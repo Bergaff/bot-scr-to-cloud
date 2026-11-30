@@ -2026,6 +2026,898 @@ sources:
     min_score: 5
     catchup: 30
 
+  # ─── Добавлено 30.11.2026: чаты популярных направлений (Таиланд, Вьетнам, Египет, Турция, Закавказье, Средняя Азия, ОАЭ, Европа) ──
+  # 127 публичных чатов из «Списка 2» (HYPOTHETICAL_CHATS.md). Оценить по статистике через неделю (CHATS_ON_TRIAL.md).
+
+  - target: "@Bangkok_Tailand"
+    title: "Bangkok_Tailand (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@nashi_pattaya_chat"
+    title: "nashi_pattaya_chat (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@nashi_phuket_chat"
+    title: "nashi_phuket_chat (Таиланд)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@phuket_chat1"
+    title: "phuket_chat1 (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Phuket_chat_priletely"
+    title: "Phuket_chat_priletely (Таиланд)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@phuket_community"
+    title: "phuket_community (Таиланд)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@phuket_connect"
+    title: "phuket_connect (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@phuket_to_go"
+    title: "phuket_to_go (Таиланд)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Phuket_forum_GeoGuru"
+    title: "Phuket_forum_GeoGuru (Таиланд)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@pkhuketa_chat"
+    title: "pkhuketa_chat (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Tailand_Pkhuket"
+    title: "Tailand_Pkhuket (Таиланд)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@tailand_chat"
+    title: "tailand_chat (Таиланд)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@tailand_chatu"
+    title: "tailand_chatu (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@TAILANDK"
+    title: "TAILANDK (Таиланд)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@ThaiIand_chat"
+    title: "ThaiIand_chat (Таиланд)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@thairuschat"
+    title: "thairuschat (Таиланд)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@chat_Vietnam_ru"
+    title: "chat_Vietnam_ru (Вьетнам)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@chat_nyachang"
+    title: "chat_nyachang (Вьетнам)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@danang_nyachang"
+    title: "danang_nyachang (Вьетнам)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@nha_trangs"
+    title: "nha_trangs (Вьетнам)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Nyachang_Vietnam"
+    title: "Nyachang_Vietnam (Вьетнам)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@nyachang_chats"
+    title: "nyachang_chats (Вьетнам)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Phu_Quoc_Vietnam"
+    title: "Phu_Quoc_Vietnam (Вьетнам)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@myHoChiMinh"
+    title: "myHoChiMinh (Вьетнам)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@RussiainVietnam"
+    title: "RussiainVietnam (Вьетнам)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Vetnam0"
+    title: "Vetnam0 (Вьетнам)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@hoshimin_baraxlanet"
+    title: "hoshimin_baraxlanet (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@fukuok_chat"
+    title: "fukuok_chat (Вьетнам)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@egipet_forum"
+    title: "egipet_forum (Египет)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@egypt_sharmelsheih"
+    title: "egypt_sharmelsheih (Египет)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Sharmelsheih_Egipet"
+    title: "Sharmelsheih_Egipet (Египет)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@sharmelshaih_chat"
+    title: "sharmelshaih_chat (Египет)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@sharmelsheikhchat"
+    title: "sharmelsheikhchat (Египет)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@sharm_el_shejh_forum"
+    title: "sharm_el_shejh_forum (Египет)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@hurgadha"
+    title: "hurgadha (Египет)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Kair_Egipet"
+    title: "Kair_Egipet (Египет)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@vse_svoi_cairo"
+    title: "vse_svoi_cairo (Египет)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@MarsaAlam_Egipet"
+    title: "MarsaAlam_Egipet (Египет)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@marsaalam_skyline"
+    title: "marsaalam_skyline (Египет)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@dahab_life"
+    title: "dahab_life (Египет)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@idakvam_egypt"
+    title: "idakvam_egypt (Египет)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Alanya_Tursia"
+    title: "Alanya_Tursia (Турция)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@adana_ru_chat"
+    title: "adana_ru_chat (Турция)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@antalyaruss"
+    title: "antalyaruss (Турция)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@AntalyaTunder"
+    title: "AntalyaTunder (Турция)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Bodrum_Tursia"
+    title: "Bodrum_Tursia (Турция)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@bodrum_turtsia"
+    title: "bodrum_turtsia (Турция)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Chat_Stambul"
+    title: "Chat_Stambul (Турция)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@istambul_gogo"
+    title: "istambul_gogo (Турция)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@kemer_chat_tr"
+    title: "kemer_chat_tr (Турция)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Fethie_Tursia"
+    title: "Fethie_Tursia (Турция)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@fethiye_oludeniz"
+    title: "fethiye_oludeniz (Турция)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Marmaris_Tursia"
+    title: "Marmaris_Tursia (Турция)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@myneboalanya"
+    title: "myneboalanya (Турция)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@russians_in_alanya"
+    title: "russians_in_alanya (Турция)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Trabzon_Tursia"
+    title: "Trabzon_Tursia (Турция)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Gazipasha_Tursia"
+    title: "Gazipasha_Tursia (Турция)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@tursia_ru"
+    title: "tursia_ru (Турция)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@canakkale_chat"
+    title: "canakkale_chat (Турция)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@sidemanavgathelp"
+    title: "sidemanavgathelp (Турция)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@chats_ge"
+    title: "chats_ge (Грузия/Армения/Азербайджан)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@georgia_lars"
+    title: "georgia_lars (Грузия/Армения/Азербайджан)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@georgia_route"
+    title: "georgia_route (Грузия/Армения/Азербайджан)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Georgiatusa"
+    title: "Georgiatusa (Грузия/Армения/Азербайджан)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@kutaisi_deti"
+    title: "kutaisi_deti (Грузия/Армения/Азербайджан)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@kobuleti_drive"
+    title: "kobuleti_drive (Грузия/Армения/Азербайджан)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@dimtimbatumi"
+    title: "dimtimbatumi (Грузия/Армения/Азербайджан)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@armeniachat"
+    title: "armeniachat (Грузия/Армения/Азербайджан)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@erevan_chat_armenia"
+    title: "erevan_chat_armenia (Грузия/Армения/Азербайджан)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Armtransport"
+    title: "Armtransport (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@poehalisnami_az"
+    title: "poehalisnami_az (Грузия/Армения/Азербайджан)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@trips_ge"
+    title: "trips_ge (Грузия/Армения/Азербайджан)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@tashkentrus"
+    title: "tashkentrus (Средняя Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@poehalisnami_uzbekistan"
+    title: "poehalisnami_uzbekistan (Средняя Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Samarqand_Toshkent"
+    title: "Samarqand_Toshkent (Средняя Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@toshkent_navoiy_samarqandd"
+    title: "toshkent_navoiy_samarqandd (Средняя Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@navoiy_paxtachi1"
+    title: "navoiy_paxtachi1 (Средняя Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@buxorom_samarqand1"
+    title: "buxorom_samarqand1 (Средняя Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@ANDIJON7979"
+    title: "ANDIJON7979 (Средняя Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@andijontoshkentgruppa"
+    title: "andijontoshkentgruppa (Средняя Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@angren_tashkent"
+    title: "angren_tashkent (Средняя Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@qarshi277"
+    title: "qarshi277 (Средняя Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@chatuzuz"
+    title: "chatuzuz (Средняя Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@poehalisnami_kokshetau"
+    title: "poehalisnami_kokshetau (Средняя Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@pop_17kz"
+    title: "pop_17kz (Средняя Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@rus_aktau"
+    title: "rus_aktau (Средняя Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Abu_Dabi1"
+    title: "Abu_Dabi1 (ОАЭ)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@said_dubai"
+    title: "said_dubai (ОАЭ)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@fujairahchat"
+    title: "fujairahchat (ОАЭ)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@cyprus"
+    title: "cyprus (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@kipr_relokaciya"
+    title: "kipr_relokaciya (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@left4portugal"
+    title: "left4portugal (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@lissabon_chatik"
+    title: "lissabon_chatik (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@serbian_chat"
+    title: "serbian_chat (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@SERBIA_LETIM"
+    title: "SERBIA_LETIM (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@MontenegroBeograd"
+    title: "MontenegroBeograd (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@tivat_chat"
+    title: "tivat_chat (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@chernogoriachat"
+    title: "chernogoriachat (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@CHERNOGORIA_LETIM"
+    title: "CHERNOGORIA_LETIM (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@BELARUS_LETIM"
+    title: "BELARUS_LETIM (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@belarus_tutu"
+    title: "belarus_tutu (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@estonia_ru"
+    title: "estonia_ru (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@estonia_russia"
+    title: "estonia_russia (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@finland_ru"
+    title: "finland_ru (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@germanykd"
+    title: "germanykd (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@germanyshodka"
+    title: "germanyshodka (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@hungaryua"
+    title: "hungaryua (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@poznan_polsha01"
+    title: "poznan_polsha01 (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@ispania9"
+    title: "ispania9 (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@ispaniyaa"
+    title: "ispaniyaa (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@italy_rome_florencia"
+    title: "italy_rome_florencia (Европа и прочее)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@italia_chat2"
+    title: "italia_chat2 (Европа и прочее)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@thessaloniki_greece"
+    title: "thessaloniki_greece (Европа и прочее)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@izrailru"
+    title: "izrailru (Европа и прочее)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@israelwithbackpack_chat"
+    title: "israelwithbackpack_chat (Таиланд)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@india_chat1"
+    title: "india_chat1 (Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@India_go"
+    title: "India_go (Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@india_info_chat"
+    title: "india_info_chat (Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@goa_topchat"
+    title: "goa_topchat (Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Shri_Lanka_RU"
+    title: "Shri_Lanka_RU (Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Shri_Lanka_Unawatuna"
+    title: "Shri_Lanka_Unawatuna (Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Shri_Lanka_Tranfer"
+    title: "Shri_Lanka_Tranfer (Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@srilankago"
+    title: "srilankago (Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@OSriLanka"
+    title: "OSriLanka (Азия)"
+    account: third
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Maldives_Go"
+    title: "Maldives_Go (Азия)"
+    account: fourth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@Mongolia7777"
+    title: "Mongolia7777 (Азия)"
+    account: fifth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
+  - target: "@mongolian_chat"
+    title: "mongolian_chat (Азия)"
+    account: sixth
+    profile: chat
+    min_score: 5
+    catchup: 30
+
   - target: "@otvezut"
     title: "Отвезут (водители, попутчики, посылки)"
     account: third
