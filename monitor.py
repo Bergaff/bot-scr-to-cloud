@@ -33,11 +33,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, Paced, add_flood_hook,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, Paced, add_flood_hook,
                            build_notifier, call, diff_authorizations, fetch_authorizations,
                            fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
                            join_snapshot, reading_stalled, sessions_summary,
-                           session_file_info, take_join_failures,
+                           session_file_info, take_gave_up, take_join_failures, _manual_link,
                            collect_topics, display_name, format_hit, hidden_author_reason,
                            invite_hash, load_dotenv, make_client, message_link, peer_id,
                            resolve_targets, topic_of, topic_title_of)
@@ -2293,12 +2293,19 @@ async def announce_joins(service, account_name: str, sources, resolved: dict, re
                          failures: dict | None = None) -> None:
     """Сообщение в бот: аккаунт вступил в чат или подал заявку (раз на событие, не каждый проход)."""
     titles = {src.target: (src.title or src.target) for src in sources}
+    new_gave_up = take_gave_up(account_name)
     for target, (code, note) in report.items():
         label = (getattr(resolved.get(target), "title", None) or titles.get(target) or target)
         if code == "requested":
             await service.send(f"📨 Аккаунт «{account_name}» подал заявку на вступление в «{label}» — "
                                f"ждёт одобрения админа (повтор не раньше чем через сутки).",
                                key=f"join_request:{account_name}:{target}", force=True)
+        elif code == "gave_up":
+            if target in new_gave_up:        # только в момент отказа; дальше чат молча ждёт ручного вступления
+                await service.send(f"🛑 Аккаунт «{account_name}»: в «{label}» не принимают заявки (подано "
+                                   f"{JOIN_REQUEST_LIMIT} раз). Больше не подаю. Вступи вручную с другого "
+                                   f"аккаунта: {_manual_link(target)}",
+                                   key=f"join_gaveup:{account_name}:{target}", force=True)
         elif code == "error" and note.startswith("вступил недавно"):
             if failures and target in failures:
                 continue          # то же самое, но подробнее, расскажет «снимок»
@@ -2362,6 +2369,7 @@ async def connect_client(client, account: AccountConfig, args) -> None:
 # Ключи: account:<имя>:me / :login / :chats / :session — значения JSON.
 
 CHAT_STATUS_TEXT = {"ok": "читается", "deferred": "вступление отложено", "pending": "ждёт одобрения админа",
+                    "gave_up": "заявки не принимают, нужно вступить вручную",
                     "not_member": "аккаунт не в чате", "error": "ошибка", "no_login": "аккаунт не вошёл"}
 
 
@@ -2981,6 +2989,7 @@ JOIN_STATUS_TEXT = {
     "deferred": "вступление ждёт очереди (не больше 3 вступлений за проход)",
     "requested": "заявка подана, ждёт админа",
     "pending": "заявка подана, ждёт админа",
+    "gave_up": "заявки не принимают (подано 5 раз) — нужно вступить вручную с другого аккаунта",
     "not_member": "аккаунт не состоит в чате",
     "error": "вступить не вышло (причина — в /chats)",
 }

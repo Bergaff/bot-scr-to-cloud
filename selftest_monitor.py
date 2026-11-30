@@ -831,6 +831,72 @@ async def main() -> None:
                           memory=ids_store, account="fifth")
     checks.append(("по id не нашлось (кэш сессии пуст) — обычный путь по ссылке, ничего не ломается",
                    len(ids_client2.calls) == 1, str(ids_rep2)[:100]))
+    # заявки на вступление: после 5 подач без ответа админа больше не подаём (вступит сам пользователь, с другого аккаунта)
+    import json as _json_req
+    from core_telegram import JOIN_REQUEST_LIMIT as _LIM, _memo_key as _mkey, take_gave_up as _tgu
+    def _age_memo(store_, account_, target_):
+        raw_ = _json_req.loads(store_.bot_state_get(_mkey(account_, target_)))
+        raw_["ts"] = "2020-01-01T00:00:00+00:00"
+        store_.bot_state_set(_mkey(account_, target_), _json_req.dumps(raw_))
+    class RequestClient:
+        def __init__(self, member=False):
+            self.imports, self.member = [], member
+        async def get_entity(self, target):
+            if self.member:
+                return Channel(-100888, "Вступили", None, left=False)
+            raise ValueError("Cannot get entity from a channel (or group) that you are not part of. Join the group and retry")
+        async def __call__(self, request):
+            self.imports.append(request)
+            raise type("InviteRequestSentError", (Exception,), {})("sent")
+    _tgu("fifth")
+    req_store = HitStore(":memory:")
+    req_client = RequestClient()
+    req_target = "https://t.me/+REQUEST01"
+    req_codes = []
+    for _ in range(_LIM + 2):
+        rep_ = {}
+        await resolve_targets(req_client, [req_target], Paced(0), auto_join=True, report=rep_, memory=req_store, account="fifth")
+        req_codes.append(rep_[req_target][0])
+        _age_memo(req_store, "fifth", req_target)          # «прошли сутки»
+    gave_text = rep_[req_target][1]
+    checks.append(("после 5 поданных заявок радар больше не подаёт: 5 попыток, дальше «отказ» без запросов к Telegram",
+                   len(req_client.imports) == _LIM and req_codes[:_LIM] == ["requested"] * _LIM
+                   and req_codes[_LIM:] == ["gave_up", "gave_up"], str(req_codes)))
+    checks.append(("в отказе — ссылка для ручного вступления и «5 раз»",
+                   "https://t.me/+REQUEST01" in gave_text and "5 раз" in gave_text, gave_text[:90]))
+    spoken_g: list[str] = []
+    class GaveService:
+        async def send(self, text, key="", force=False):
+            spoken_g.append(text)
+            return True
+    # первое сообщение — один раз, в момент отказа (счётчик «новых отказов» забираем при анонсе)
+    from core_telegram import GAVE_UP_NOW as _GUN
+    checks.append(("об отказе запомнено ровно один раз (не при каждом проходе)",
+                   list(_GUN) == [("fifth", req_target)], str(list(_GUN))))
+    await monitor_module.announce_joins(GaveService(), "fifth", [Source(target=req_target, title="Чат")], {},
+                                        {req_target: ("gave_up", gave_text)})
+    await monitor_module.announce_joins(GaveService(), "fifth", [Source(target=req_target, title="Чат")], {},
+                                        {req_target: ("gave_up", gave_text)})
+    checks.append(("в бот уходит одно сообщение «не принимают заявки, вступи вручную» со ссылкой",
+                   len(spoken_g) == 1 and "вступи вручную" in spoken_g[0].lower() and "REQUEST01" in spoken_g[0], str(spoken_g)[:120]))
+    member_req = RequestClient(member=True)
+    mem_rep: dict = {}
+    await resolve_targets(member_req, [req_target], Paced(0), auto_join=True, report=mem_rep, memory=req_store, account="fifth")
+    checks.append(("пользователь вступил сам — отказ снимается, чат читается, заявок не подаём",
+                   mem_rep[req_target][0] == "ok" and not member_req.imports
+                   and not req_store.bot_state_get(_mkey("fifth", req_target)), str(mem_rep)))
+    # публичный чат с заявкой: то же самое
+    pub_req_store = HitStore(":memory:")
+    pub_req = PublicClient(join_error="InviteRequestSentError")
+    pub_codes = []
+    for _ in range(_LIM + 1):
+        rep_ = {}
+        await resolve_targets(pub_req, ["@needsapproval"], Paced(0), auto_join=True, report=rep_, memory=pub_req_store, account="sixth")
+        pub_codes.append(rep_["@needsapproval"][0])
+        _age_memo(pub_req_store, "sixth", "@needsapproval")
+    checks.append(("публичный чат с одобрением админа: после 5 заявок тоже отказ без вступлений",
+                   len(pub_req.joins) == _LIM and pub_codes[-1] == "gave_up", str(pub_codes)))
+    _tgu("sixth")
     # публичный чат, где аккаунт не участник: читается без вступления — тревоги нет; закрытый (без username) — как раньше
     spoken.clear()
     pub_chan = SimpleNamespace(username="vgruzii", title="Грузия", id=1, broadcast=True, megagroup=False)

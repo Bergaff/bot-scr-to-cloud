@@ -191,7 +191,11 @@ MAX_JOINS_PER_PASS = 3
 
 # Как долго не повторять вступление после исхода (часы): заявка ждёт админа — повторная подача
 # только занимает слот из MAX_JOINS_PER_PASS; ошибку тоже не надо долбить каждые 10 минут.
-JOIN_RETRY_HOURS = {"pending": 24.0, "error": 6.0, "deferred": 1.0, "joined": 24.0}
+JOIN_RETRY_HOURS = {"pending": 24.0, "error": 6.0, "deferred": 1.0, "joined": 24.0, "gave_up": 24.0}
+
+# Сколько раз радар подаёт заявку на вступление в один чат. Если после этого админ не принял — больше не
+# подаём (не лезем зря, не рискуем аккаунтом): пользователь вступит в такие чаты сам, с другого аккаунта.
+JOIN_REQUEST_LIMIT = 5
 
 # «joined» — мы только что вступили. Если Telegram через проход снова говорит «ты не участник»
 # (антибот/капча выкинули новичка или данные устарели), заново вступать каждые 10 минут нельзя:
@@ -223,16 +227,72 @@ def _memo_recent(memory, account: str, target: str) -> tuple[str, str] | None:
     return None
 
 
-def _memo_put(memory, account: str, target: str, code: str = "", text: str = "") -> None:
-    """Запомнить исход вступления; пустой code — стереть (вступили или заявку одобрили)."""
+def _memo_requests(memory, account: str, target: str) -> int:
+    """Сколько заявок на вступление в этот чат подал аккаунт (счётчик живёт, пока заявку не приняли)."""
+    if memory is None:
+        return 0
+    try:
+        raw = memory.bot_state_get(_memo_key(account, target))
+        return int((json.loads(raw) if raw else {}).get("n", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _memo_put(memory, account: str, target: str, code: str = "", text: str = "",
+              requests: int | None = None) -> None:
+    """Запомнить исход вступления; пустой code — стереть (вступили или заявку одобрили).
+
+    requests — новое число поданных заявок; не задано — прежнее число сохраняется (кроме «joined»: вступили, счёт с нуля)."""
     if memory is None:
         return
     try:
+        if code and requests is None:
+            requests = 0 if code == "joined" else _memo_requests(memory, account, target)
         memory.bot_state_set(_memo_key(account, target), json.dumps(
-            {"code": code, "text": text, "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")},
+            {"code": code, "text": text, "n": requests or 0,
+             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")},
             ensure_ascii=False) if code else "")
     except Exception:  # noqa: BLE001
         pass
+
+
+# Чаты, от которых аккаунт отказался только что (после JOIN_REQUEST_LIMIT заявок): (аккаунт, цель) -> текст.
+# Монитор сообщает о них в бот один раз, при отказе.
+GAVE_UP_NOW: dict[tuple[str, str], str] = {}
+
+
+def _manual_link(target: str) -> str:
+    return target if target.startswith("http") else f"https://t.me/{target.lstrip('@')}"
+
+
+def _give_up(memory, account: str, target: str) -> tuple[str, str]:
+    """Отказаться от вступления: заявок больше не подаём, раз в сутки лишь проверяем, не вступил ли аккаунт сам
+    (или его добавили). Об отказе сообщаем один раз."""
+    try:
+        raw = memory.bot_state_get(_memo_key(account, target)) if memory is not None else ""
+        was_given_up = bool(raw) and json.loads(raw).get("code") == "gave_up"
+    except Exception:  # noqa: BLE001
+        was_given_up = False
+    text = (f"заявку подавали {JOIN_REQUEST_LIMIT} раз — не приняли, больше не подаю. "
+            f"Вступи вручную с другого аккаунта: {_manual_link(target)}")
+    _memo_put(memory, account, target, "gave_up", text, requests=JOIN_REQUEST_LIMIT)
+    if not was_given_up:
+        GAVE_UP_NOW[(account, target)] = text
+    return "gave_up", text
+
+
+def take_gave_up(account: str) -> dict[str, str]:
+    """Забрать (и стереть) отказы этого аккаунта: {цель: текст}."""
+    taken = {t: text for (acc, t), text in GAVE_UP_NOW.items() if acc == account}
+    for target in taken:
+        GAVE_UP_NOW.pop((account, target), None)
+    return taken
+
+
+def _request_note(memory, account: str, target: str, text: str) -> tuple[int, str]:
+    """Заявка подана: учесть её в счётчике и дописать номер к тексту."""
+    n = _memo_requests(memory, account, target) + 1
+    return n, f"{text} (заявка {n} из {JOIN_REQUEST_LIMIT})"
 
 
 def _known_chat_id(memory, account: str, target: str) -> int | None:
@@ -547,6 +607,9 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                     else:
                         report[target] = ("pending" if recent[0] == "pending" else recent[0], recent[1])
                     continue
+                if _memo_requests(memory, account, target) >= JOIN_REQUEST_LIMIT:
+                    report[target] = _give_up(memory, account, target)       # заявки не принимают: не продолжаем
+                    continue
                 if max_joins and joins_done >= max_joins:
                     print(f"[i] вступление в {target} отложено: за проход не больше {max_joins} "
                           f"вступлений (чтобы не злить Telegram), дойдёт в следующий проход",
@@ -560,7 +623,11 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                 if entity is None:
                     code = outcome.get("code", "error")
                     text = outcome.get("text", "вступить не удалось")
-                    _memo_put(memory, account, target, "pending" if code == "pending" else code, text)
+                    if code == "pending":
+                        n, text = _request_note(memory, account, target, text)
+                        _memo_put(memory, account, target, "pending", text, requests=n)
+                    else:
+                        _memo_put(memory, account, target, code, text)
                     report[target] = ("requested" if code == "pending" else code, text)
                     if outcome.get("kind"):
                         _note_failure(account, target, "invite", outcome["kind"], outcome.get("detail", ""), hash_=hash_)
@@ -596,6 +663,8 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                                  else "Telegram не считает аккаунт участником сразу после вступления "
                                       "(проверить запросом GetParticipant не вышло)")
                         _note_failure(account, target, "flap", "NotMemberAfterJoin", proof, entity=entity)
+                elif _memo_requests(memory, account, target) >= JOIN_REQUEST_LIMIT:
+                    status = _give_up(memory, account, target)               # заявки не принимают: не продолжаем
                 elif max_joins and joins_done >= max_joins:
                     status = ("deferred", f"вступление отложено (не больше {max_joins} за проход), дойдёт позже")
                 else:
@@ -607,9 +676,12 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                         entity = joined or entity
                         _memo_put(memory, account, target, "joined")
                         status = ("ok", outcome.get("text") or "вступил в этом проходе")
+                    elif code == "requested":
+                        n, note = _request_note(memory, account, target, outcome.get("text", ""))
+                        _memo_put(memory, account, target, "pending", note, requests=n)
+                        status = (code, note)
                     else:
-                        _memo_put(memory, account, target, code if code != "requested" else "pending",
-                                  outcome.get("text", ""))
+                        _memo_put(memory, account, target, code, outcome.get("text", ""))
                         status = (code, outcome.get("text", ""))
                         if outcome.get("kind") and code in ("error", "deferred"):
                             _note_failure(account, target, "join", outcome["kind"], outcome.get("detail", ""), entity=entity)
