@@ -897,6 +897,36 @@ async def main() -> None:
     checks.append(("публичный чат с одобрением админа: после 5 заявок тоже отказ без вступлений",
                    len(pub_req.joins) == _LIM and pub_codes[-1] == "gave_up", str(pub_codes)))
     _tgu("sixth")
+    # много публичных чатов, уже разрешённых раньше: по id пачками, без поиска по имени на каждый (иначе 97 чатов × ~2 с)
+    class BatchClient:
+        def __init__(self, forbidden=()):
+            self.name_calls, self.batches, self.forbidden = [], [], set(forbidden)
+        async def get_entity(self, target):
+            if isinstance(target, (list, tuple)):
+                self.batches.append(list(target))
+                return [type("ChannelForbidden", (), {"id": abs(i)})() if i in self.forbidden
+                        else Channel(i, f"Чат {i}", f"u{abs(i)}", left=False) for i in target]
+            self.name_calls.append(target)
+            return Channel(-100999, "по имени", target.lstrip("@"), left=False)
+    pre_store = HitStore(":memory:")
+    pre_targets = [f"@pub{i}" for i in range(85)]
+    monitor_module._state_put(pre_store, "account:fourth:chats", {"items": [
+        {"target": t, "status": "ok", "id": -1001000000000 - i} for i, t in enumerate(pre_targets)]})
+    pre_client = BatchClient()
+    pre_res = await resolve_targets(pre_client, pre_targets, Paced(0), auto_join=True, report={}, memory=pre_store, account="fourth")
+    checks.append(("85 уже известных публичных чатов: 3 запроса по id (по 40), поиска по имени нет",
+                   len(pre_client.batches) == 3 and not pre_client.name_calls and len(pre_res) == 85,
+                   f"пачек {len(pre_client.batches)}, по имени {len(pre_client.name_calls)}"))
+    forb_client = BatchClient(forbidden=[-1001000000001])
+    forb_rep: dict = {}
+    forb_res = await resolve_targets(forb_client, pre_targets[:3], Paced(0), auto_join=False, report=forb_rep,
+                                     memory=pre_store, account="fourth")
+    checks.append(("чат закрыт/удалён (Forbidden в ответе): он идёт обычным путём, остальные — из пачки",
+                   forb_client.name_calls == ["@pub1"] and len(forb_res) == 3, str(forb_client.name_calls)))
+    new_client = BatchClient()
+    await resolve_targets(new_client, ["@brand_new"], Paced(0), auto_join=True, report={}, memory=pre_store, account="fourth")
+    checks.append(("новый чат без записи о прошлом проходе — как раньше, по имени",
+                   new_client.name_calls == ["@brand_new"] and not new_client.batches, str(new_client.name_calls)))
     # публичный чат, где аккаунт не участник: читается без вступления — тревоги нет; закрытый (без username) — как раньше
     spoken.clear()
     pub_chan = SimpleNamespace(username="vgruzii", title="Грузия", id=1, broadcast=True, megagroup=False)
@@ -2731,6 +2761,51 @@ async def main() -> None:
     checks.append(("вход сломанной сессии: причина запоминается (для сообщения в бота)",
                    dead_exit and monitor_module.CONNECT_FAILURES.get("second", ("",))[0] == "AuthKeyDuplicatedError",
                    str(monitor_module.CONNECT_FAILURES)))
+    # сбой серверов Telegram при входе («RPCError -500: No workers running») — не выход из аккаунта
+    monitor_module.LOGIN_RETRY_PAUSE = 0.0
+    class FlakyClient:
+        def __init__(self, fails):
+            self.fails, self.starts, self.disconnects = fails, 0, 0
+        async def start(self):
+            self.starts += 1
+            if self.starts <= self.fails:
+                raise type("ServerError", (Exception,), {})("RPCError -500: No workers running")
+        async def disconnect(self):
+            self.disconnects += 1
+    flaky = FlakyClient(2)
+    await monitor_module.connect_client(flaky, SimpleNamespace(name="fourth", session="fourth_session"), SimpleNamespace())
+    checks.append(("сбой Telegram -500 при входе: повторяем (до 3 попыток), на третьей вошли — без ошибок",
+                   flaky.starts == 3 and flaky.disconnects == 2, f"попыток {flaky.starts}"))
+    flaky_dead = FlakyClient(99)
+    monitor_module.CONNECT_FAILURES.pop("fourth", None)
+    try:
+        await monitor_module.connect_client(flaky_dead, SimpleNamespace(name="fourth", session="fourth_session"), SimpleNamespace())
+        flaky_exit = False
+    except SystemExit:
+        flaky_exit = True
+    checks.append(("если Telegram так и не ответил: ровно 3 попытки, причина ServerError запомнена как временная",
+                   flaky_exit and flaky_dead.starts == 3
+                   and monitor_module.CONNECT_FAILURES["fourth"][0] in monitor_module.TRANSIENT_LOGIN_KINDS,
+                   str(monitor_module.CONNECT_FAILURES.get("fourth"))[:90]))
+    monitor_module.CONNECT_FAILURES.pop("fourth", None)
+    flaky_auth = FlakyClient(0)
+    class DeadAuth(FlakyClient):
+        async def start(self):
+            self.starts += 1
+            raise type("AuthKeyUnregisteredError", (Exception,), {})("dead")
+    dead_auth = DeadAuth(0)
+    try:
+        await monitor_module.connect_client(dead_auth, SimpleNamespace(name="fourth", session="fourth_session"), SimpleNamespace())
+    except SystemExit:
+        pass
+    checks.append(("настоящая смерть сессии не повторяется: одна попытка, это не временный сбой",
+                   dead_auth.starts == 1 and "AuthKeyUnregisteredError" not in monitor_module.TRANSIENT_LOGIN_KINDS, ""))
+    monitor_module.CONNECT_FAILURES.pop("fourth", None)
+    mon_text = Path("monitor.py").read_text(encoding="utf-8")
+    seg = mon_text[mon_text.index("transient = fail_kind in TRANSIENT_LOGIN_KINDS"):][:1400]
+    checks.append(("временный сбой входа не пишет «вышел из аккаунта» и не портит статусы чатов (record_login/no_login только для настоящих)",
+                   "if not transient:" in seg and seg.index("if not transient:") < seg.index("record_login(")
+                   and seg.index("record_login(") < seg.index("record_account_chats(") and "transient_failed.append" in seg, ""))
     class EofClient:                        # Telethon спрашивает телефон: сессия не авторизована
         def __init__(self, reply=None):
             self.reply, self.connected = reply, True

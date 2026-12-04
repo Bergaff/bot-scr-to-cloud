@@ -295,20 +295,23 @@ def _request_note(memory, account: str, target: str, text: str) -> tuple[int, st
     return n, f"{text} (заявка {n} из {JOIN_REQUEST_LIMIT})"
 
 
-def _known_chat_id(memory, account: str, target: str) -> int | None:
-    """id чата из прошлого прохода (запись «чаты аккаунта»): по нему приватный чат находится без запроса
-    CheckChatInvite, на который Telegram быстро ставит FloodWait, если проверять десятки ссылок каждый проход."""
+PREFETCH_BATCH = 40     # сколько чатов за один запрос по id (Telegram отдаёт до 100)
+
+
+def _known_chat_ids(memory, account: str) -> dict[str, int]:
+    """{цель: id чата} из записи «чаты аккаунта» прошлого прохода — только те, что тогда читались (статус ok)."""
     if memory is None or not account:
-        return None
+        return {}
+    out: dict[str, int] = {}
     try:
         data = json.loads(memory.bot_state_get(f"account:{account}:chats") or "{}")
         for item in data.get("items", []):
-            if isinstance(item, dict) and item.get("target") == target and item.get("status") == "ok" \
-                    and item.get("id") is not None:
-                return int(item["id"])
+            if isinstance(item, dict) and item.get("status") == "ok" and item.get("id") is not None \
+                    and item.get("target"):
+                out[str(item["target"])] = int(item["id"])
     except Exception:  # noqa: BLE001
-        return None
-    return None
+        return {}
+    return out
 
 
 def _needs_join(entity) -> bool:
@@ -531,26 +534,36 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
         report = {}
     joins_done = 0
     invite_flood = False          # Telegram посадил проверку приглашений на FloodWait: до конца прохода их не трогаем
-    # Приватные чаты, где аккаунт уже был: достаём по id из прошлого прохода ОДНИМ запросом, а не проверкой
-    # ссылки на каждый чат (CheckChatInvite на десятки ссылок подряд упирается в FloodWait на 4 минуты).
+    # Чаты, которые аккаунт уже разрешал в прошлых проходах: достаём по id пачками (один запрос на ~40 чатов), а не
+    # поиском по имени/ссылке на каждый чат. Поиск идёт с паузой ~2 с на чат: 97 чатов съедали 200+ секунд и чтение
+    # не начиналось; а проверка приглашений (CheckChatInvite) ещё и ловит FloodWait на 4 минуты.
     prefetched: dict[str, object] = {}
     known_ids: dict[str, int] = {}
-    if auto_join and memory is not None:
+    if memory is not None and account:
+        ids_map = _known_chat_ids(memory, account)
         for raw in targets:
             t = raw.strip()
-            if t and invite_hash(t):
-                recent_pre = _memo_recent(memory, account, t)
-                cid = _known_chat_id(memory, account, t)
-                if cid is not None and not (recent_pre and recent_pre[0] != "joined"):
-                    known_ids[t] = cid
+            if not t or t not in ids_map:
+                continue
+            recent_pre = _memo_recent(memory, account, t) if invite_hash(t) else None
+            if recent_pre and recent_pre[0] != "joined":
+                continue                        # по приглашению недавно был отказ/заявка: решает обычный путь
+            known_ids[t] = ids_map[t]
         if known_ids:
-            try:
-                batch = await call(lambda: client.get_entity(list(known_ids.values())), paced,
-                                   label=f"get_entity({len(known_ids)} приватных чатов по id)", retries=1)
-                if isinstance(batch, (list, tuple)) and len(batch) == len(known_ids):
-                    prefetched = dict(zip(known_ids, batch))
-            except Exception as exc:  # noqa: BLE001 - не вышло пачкой: ниже по одному
-                print(f"[i] приватные чаты пачкой не нашлись ({type(exc).__name__}), ищем по одному", file=sys.stderr)
+            items = list(known_ids.items())
+            for start in range(0, len(items), PREFETCH_BATCH):
+                chunk = items[start:start + PREFETCH_BATCH]
+                try:
+                    batch = await call(lambda ids=[cid for _t, cid in chunk]: client.get_entity(ids), paced,
+                                       label=f"get_entity({len(chunk)} чатов по id)", retries=1)
+                except Exception as exc:  # noqa: BLE001 - не вышло пачкой: эти чаты разрешатся по одному
+                    print(f"[i] чаты пачкой по id не нашлись ({type(exc).__name__}), ищем по одному", file=sys.stderr)
+                    continue
+                if isinstance(batch, (list, tuple)) and len(batch) == len(chunk):
+                    for (t, _cid), item in zip(chunk, batch):
+                        # Forbidden/Empty — чат закрыт или удалён: пусть разберёт обычный путь с понятной причиной
+                        if type(item).__name__ in ("Channel", "Chat", "User"):
+                            prefetched[t] = item
     for raw in targets:
         target = raw.strip()
         if not target:
@@ -563,13 +576,7 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
             if recent_pre and recent_pre[0] != "joined":
                 report[target] = (recent_pre[0], recent_pre[1])      # исход уже известен: Telegram не дёргаем
                 continue
-            if target in known_ids:                                   # был в чате: пробуем по id, без проверки ссылки
-                try:
-                    entity = await call(lambda cid=known_ids[target]: client.get_entity(cid), paced,
-                                        label=f"get_entity({target} по id)", retries=1)
-                except Exception:  # noqa: BLE001
-                    entity = None
-            if entity is None and (invite_flood or (max_joins and joins_done >= max_joins)):
+            if invite_flood or (max_joins and joins_done >= max_joins):
                 report[target] = ("deferred", "проверка приглашения отложена (ограничения Telegram и лимит "
                                               "вступлений за проход), дойдёт в следующий проход")
                 continue
@@ -1087,6 +1094,12 @@ def build_notifier(mode: str, notify_file_path: str = "hits.log", explain: bool 
 # его сеансов (устройство, приложение, IP, страна, даты) и сообщения самого Telegram (777000:
 # «Новый вход…»). Радар запоминает их; когда сеанс умирает — в бот уходит последний снимок.
 # ---------------------------------------------------------------------------------------------
+
+# Сбои входа, которые сессию НЕ убивают: серверы Telegram не ответили («RPCError -500: No workers running»,
+# обрыв связи, таймаут). Повторяем вход, при неудаче — проход идёт без аккаунта и ничего не помечаем как «вышел».
+TRANSIENT_LOGIN_KINDS = {"ServerError", "InternalServerError", "RpcCallFailError", "RpcMcgetFailError",
+                         "TimeoutError", "TimedOutError", "ConnectionError", "ConnectionResetError",
+                         "ConnectionRefusedError", "ConnectionAbortedError", "OSError", "IncompleteReadError"}
 
 SESSION_ERROR_TEXT = {
     "AuthKeyUnregisteredError": "Telegram больше не признаёт ключ этой сессии: сеанс завершён (в Telegram → Настройки → "

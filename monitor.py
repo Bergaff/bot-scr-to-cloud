@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, Paced, add_flood_hook,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
                            build_notifier, call, diff_authorizations, fetch_authorizations,
                            fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
                            join_snapshot, reading_stalled, sessions_summary,
@@ -2335,10 +2335,28 @@ async def probe_session_failure(client, session_path: str) -> str:
     return "SessionNotAuthorized"
 
 
+LOGIN_ATTEMPTS = 3            # сбой серверов Telegram при входе: столько попыток
+LOGIN_RETRY_PAUSE = 4.0       # пауза перед повтором, секунд (умножается на номер попытки)
+TRANSIENT_ALERT_PASSES = 3    # сколько проходов подряд вход не удаётся, прежде чем писать в бот
+
+
 async def connect_client(client, account: AccountConfig, args) -> None:
     """Вход в Telegram с понятными подсказками вместо трейсбеков."""
     try:
-        await client.start()
+        for attempt in range(LOGIN_ATTEMPTS):
+            try:
+                await client.start()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ not in TRANSIENT_LOGIN_KINDS or attempt == LOGIN_ATTEMPTS - 1:
+                    raise
+                print(f"[i] «{account.name}»: Telegram не ответил при входе ({type(exc).__name__}), "
+                      f"повтор {attempt + 2} из {LOGIN_ATTEMPTS}", file=sys.stderr)
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(LOGIN_RETRY_PAUSE * (attempt + 1))
     except Exception as exc:  # noqa: BLE001
         name = type(exc).__name__
         if isinstance(exc, EOFError):
@@ -4077,6 +4095,7 @@ async def async_main(args) -> None:
 
     runners: list[tuple[AccountConfig, object, Monitor]] = []
     failed_accounts: list[str] = []
+    transient_failed: list[str] = []
     for acc in accounts:
         acc_sources = buckets[acc.name]
         if not acc_sources:
@@ -4113,13 +4132,19 @@ async def async_main(args) -> None:
             # Бот должен ВИДЕТЬ, что аккаунт не вошёл (/accounts, /status), даже если проход
             # дальше упадёт: пишем состояние до любых решений ниже.
             fail_kind, fail_text = CONNECT_FAILURES.get(acc.name, ("ConnectError", "не удалось войти"))
-            record_login(store, acc.name, False, fail_kind, fail_text)
-            record_account_chats(store, acc.name, acc_sources, no_login=True)
+            transient = fail_kind in TRANSIENT_LOGIN_KINDS
+            if not transient:
+                record_login(store, acc.name, False, fail_kind, fail_text)
+                record_account_chats(store, acc.name, acc_sources, no_login=True)
             # В одном проходе (облако) один сломанный аккаунт не должен останавливать остальные:
             # раньше из-за одной сессии second не читал и main. Живой режим и --test-forward — как раньше.
             if not args.once or args.test_forward or len(accounts) < 2:
                 raise
-            failed_accounts.append(acc.name)
+            if transient:
+                # Сбой на стороне Telegram: сессия цела, «вышел из аккаунта» не пишем и список чатов не портим
+                transient_failed.append(acc.name)
+            else:
+                failed_accounts.append(acc.name)
             continue
         me = await client.get_me()
         prefix = f"[{acc.name}] " if multi else ""
@@ -4129,6 +4154,8 @@ async def async_main(args) -> None:
         record_account_me(store, acc.name, me)
         record_session_key(store, acc.name, session_file_info(f"{acc.session}.session"))
         await watch_account_security(service, client, store, acc.name)
+        if store.bot_state_get(f"account:{acc.name}:transient_n"):
+            store.bot_state_set(f"account:{acc.name}:transient_n", "")
         if record_login(store, acc.name, True):
             await service.send(f"✅ Аккаунт «{acc.name}» снова вошёл в Telegram "
                                f"({display_name(me)}, id {me.id}) — чтение его чатов возобновлено.",
@@ -4161,6 +4188,18 @@ async def async_main(args) -> None:
                           drop_seekers=not args.keep_seekers, sender_dedup=not args.no_sender_dedup)
         runners.append((acc, client, monitor))
 
+    for name in transient_failed:
+        kind, why = CONNECT_FAILURES.get(name, ("ServerError", "Telegram не ответил"))
+        store.log_error(kind, f"аккаунт «{name}»: {why}"[:300], account=name)
+        count = int(store.bot_state_get(f"account:{name}:transient_n") or 0) + 1
+        store.bot_state_set(f"account:{name}:transient_n", str(count))
+        print(f"[!] «{name}»: Telegram не ответил при входе ({kind}), сессия цела — проход без него "
+              f"(подряд {count})", file=sys.stderr)
+        if count == TRANSIENT_ALERT_PASSES:
+            await service.send(f"⏳ Аккаунт «{name}» уже {count} прохода подряд не может войти: Telegram отвечает "
+                               f"ошибкой ({why[:120]}). Это сбой на стороне Telegram, сессия не слетела — чаты "
+                               f"этого аккаунта читаются позже сами. Если не пройдёт за пару часов, напиши.",
+                               key=f"login_transient:{name}", force=True)
     if failed_accounts:
         for name in failed_accounts:
             kind, why = CONNECT_FAILURES.get(name, ("ConnectError", "не удалось войти"))
@@ -4194,7 +4233,7 @@ async def async_main(args) -> None:
 
     if not runners:
         sys.exit("Нет чатов для работы: проверь список источников и поле account в sources.yaml"
-                 if not failed_accounts else
+                 if not failed_accounts and not transient_failed else
                  "Ни один аккаунт не вошёл в Telegram — читать нечем (см. причины выше)")
 
     if order_mode == "random" and len(sources) > 1:
