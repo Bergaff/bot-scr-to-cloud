@@ -1079,8 +1079,15 @@ class BotPanel:
                 line += f" · ⚠️ не прочиталось {health['failed']} ({kinds})"
             if health.get("left"):
                 line += f" · не дошли до {health['left']} (время вышло)"
+        unresolved = health.get("unresolved_by_status") or {}
+        if unresolved:
+            short = {"deferred": "отложены до следующих проходов", "error": "не разрешились (ошибка)", "pending": "заявка ждёт админа",
+                     "requested": "заявка подана", "gave_up": "заявки не принимают", "not_member": "аккаунт не в чате",
+                     "no_login": "аккаунт не вошёл"}
+            line += "\n   🧩 не в работе: " + ", ".join(f"{n} — {short.get(c, c)}" for c, n in
+                                                       sorted(unresolved.items(), key=lambda kv: -kv[1]))
         timing = health.get("timing") or {}
-        if timing and (health.get("left") or int(timing.get("slept_s") or 0) >= 30):
+        if timing and (health.get("left") or unresolved or state.get("stalled") or int(timing.get("slept_s") or 0) >= 30):
             line += (f"\n   ⏱ последний проход: подготовка чатов {timing.get('setup_s', 0)} с, чтение {timing.get('read_s', 0)} с"
                      + (f"; Telegram заставил ждать {timing['slept_s']} с ({timing.get('flood_label') or '?'})"
                         if int(timing.get("slept_s") or 0) else ""))

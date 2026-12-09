@@ -2998,6 +2998,18 @@ def record_read_health(store, account_name: str, monitor, timing: dict | None = 
     if by_status:
         data["failed_by_status"] = by_status
         data["failed_examples"] = [t for t, _k in (getattr(monitor, "read_failures", []) or [])[:6]]
+    # Почему не все чаты из конфига в работе: сколько ждёт разбора, сколько с ошибкой, заявок и т. д. (по статусам /chats)
+    items = [i for i in _state_json(store, f"account:{account_name}:chats").get("items", []) if isinstance(i, dict)]
+    not_ok: dict[str, int] = {}
+    notes: dict[str, str] = {}
+    for item in items:
+        code = str(item.get("status") or "?")
+        if code != "ok":
+            not_ok[code] = not_ok.get(code, 0) + 1
+            notes.setdefault(code, str(item.get("note") or "")[:90])
+    if not_ok:
+        data["unresolved_by_status"] = not_ok
+        data["unresolved_notes"] = notes
     _state_put(store, f"account:{account_name}:reads", data)
     return data
 
@@ -3013,6 +3025,11 @@ JOIN_STATUS_TEXT = {
 }
 
 
+_CHAT_CODE_SHORT = {"deferred": "отложены (дойдут в следующие проходы)", "error": "не разрешились (ошибка)",
+                    "pending": "заявка ждёт админа", "requested": "заявка подана", "gave_up": "заявки не принимают",
+                    "not_member": "аккаунт не в чате", "no_login": "аккаунт не вошёл"}
+
+
 def read_health_text(health: dict, today: int, average: float) -> str:
     """Короткий текст для тревоги и /accounts: что известно про чтение."""
     parts = [f"сегодня прочитано {today}" + (f" (обычно ≈{average:.0f} в день)" if average else "")]
@@ -3022,6 +3039,17 @@ def read_health_text(health: dict, today: int, average: float) -> str:
             kinds = ", ".join(f"{kind} ×{count}" for kind, count in (health.get("kinds") or {}).items())
             parts.append(f"не прочиталось {health['failed']}: {kinds}")
     text = "; ".join(parts)
+    unresolved = (health or {}).get("unresolved_by_status") or {}
+    if unresolved:
+        notes = (health or {}).get("unresolved_notes") or {}
+        why_not = "; ".join(f"{count} — {_CHAT_CODE_SHORT.get(code, code)}" + (f" («{notes[code]}»)" if notes.get(code) and code == "error" else "")
+                            for code, count in sorted(unresolved.items(), key=lambda kv: -kv[1]))
+        text += f".\nНе в работе: {why_not}"
+    timing = (health or {}).get("timing") or {}
+    if timing:
+        text += (f".\nПоследний проход: подготовка чатов {timing.get('setup_s', 0)} с, чтение {timing.get('read_s', 0)} с"
+                 + (f", Telegram заставил ждать {timing['slept_s']} с ({timing.get('flood_label') or '?'})"
+                    if int(timing.get("slept_s") or 0) else ""))
     by_status = health.get("failed_by_status") if health else None
     if by_status:
         why = "; ".join(f"{count} — {JOIN_STATUS_TEXT.get(code, 'статус ' + code)}"

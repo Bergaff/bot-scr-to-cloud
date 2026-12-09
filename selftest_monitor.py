@@ -2568,6 +2568,18 @@ async def main() -> None:
                    "подготовка чатов 250 с, чтение 40 с" in line_t and "ждать 180 с (join(@x))" in line_t and "почти ничего" in line_t,
                    line_t[:240]))
 
+    line_u = _BPt._read_line(object.__new__(_BPt), {"read_today": 14, "read_avg": 6056, "stalled": True,
+                                                    "read_health": {"resolved": 50, "chats": 93,
+                                                                    "unresolved_by_status": {"deferred": 40, "error": 3},
+                                                                    "timing": {"setup_s": 140, "read_s": 60, "slept_s": 0}}})
+    checks.append(("/accounts: почему не все чаты в работе (отложены / ошибка) и тайминг видны и без «не дошли до»",
+                   "40 — отложены" in line_u and "3 — не разрешились" in line_u and "подготовка чатов 140 с" in line_u, line_u[:260]))
+    txt_u = monitor_module.read_health_text({"chats": 93, "resolved": 50, "unresolved_by_status": {"deferred": 40, "error": 3},
+                                             "unresolved_notes": {"error": "не разрешился: ValueError"},
+                                             "timing": {"setup_s": 140, "read_s": 60, "slept_s": 0}}, 14, 6056)
+    checks.append(("тревога «не читает»: в тексте причина по чатам и куда ушёл проход",
+                   "Не в работе: 40 — отложены" in txt_u and "Последний проход: подготовка чатов 140 с" in txt_u, txt_u[-200:]))
+
     text_left = monitor_module.ServiceNotify.pass_summary(
         now=datetime(2026, 9, 28, 12, 40, tzinfo=timezone.utc), seconds=540.0,
         read=100, found=0, forwarded=0, per_account=[("main", 100, 0)], errors=0,
