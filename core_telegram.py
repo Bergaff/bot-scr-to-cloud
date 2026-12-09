@@ -308,7 +308,7 @@ def _known_chat_ids(memory, account: str) -> dict[str, int]:
     try:
         data = json.loads(memory.bot_state_get(f"account:{account}:chats") or "{}")
         for item in data.get("items", []):
-            if isinstance(item, dict) and item.get("status") == "ok" and item.get("id") is not None \
+            if isinstance(item, dict) and item.get("status") in ("ok", "deferred") and item.get("id") is not None \
                     and item.get("target"):
                 out[str(item["target"])] = int(item["id"])
     except Exception:  # noqa: BLE001
@@ -554,7 +554,18 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                 continue                        # по приглашению недавно был отказ/заявка: решает обычный путь
             known_ids[t] = ids_map[t]
         if known_ids:
-            items = list(known_ids.items())
+            items: list = list(known_ids.items())
+            # Достаём пачкой только те чаты, чей access_hash лежит в кэше сессии. Один незнакомый id роняет всю пачку
+            # (Telethon лезет за ним в сеть и кончает ValueError) — и все чаты снова уходят в поиск по одному.
+            sess = getattr(client, "session", None)
+            if sess is not None and callable(getattr(sess, "get_input_entity", None)):
+                cached = []
+                for t_, cid_ in items:
+                    try:
+                        cached.append((t_, sess.get_input_entity(cid_)))
+                    except Exception:  # noqa: BLE001 - в кэше нет: обычный путь
+                        continue
+                items = cached
             for start in range(0, len(items), PREFETCH_BATCH):
                 chunk = items[start:start + PREFETCH_BATCH]
                 try:
@@ -568,8 +579,9 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                         # Forbidden/Empty — чат закрыт или удалён: пусть разберёт обычный путь с понятной причиной
                         if type(item).__name__ in ("Channel", "Chat", "User"):
                             prefetched[t] = item
-    # Порядок: сначала то, что достали пачкой, новые и отложенные; чаты, которые в прошлый раз не разрешились
-    # (ошибка), — в конец, иначе одни и те же «битые» съедали бы время подготовки, а хвост списка не доходил.
+    # Порядок: сначала достали пачкой, новые и отложенные (им не хватило времени в прошлый раз), потом остальные,
+    # а чаты, которые не разрешились (ошибка), — в самый конец: иначе одни и те же съедали бы время подготовки,
+    # а хвост списка не доходил. Отложенный чат в следующий раз идёт первым, так что очередь вращается.
     previous: dict[str, str] = {}
     if memory is not None and account:
         try:
@@ -578,7 +590,7 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
         except Exception:  # noqa: BLE001
             previous = {}
     ordered = sorted((t.strip() for t in targets if t.strip()),
-                     key=lambda t: 1 if (t not in prefetched and previous.get(t) == "error") else 0)
+                     key=lambda t: 0 if t in prefetched else (2 if previous.get(t) == "error" else (1 if previous.get(t) == "ok" else 0)))
     for target in ordered:
         if time_budget is not None and target not in prefetched and time.monotonic() - started_at > time_budget:
             report[target] = ("deferred", "разбор чата отложен: время подготовки прохода вышло, дойдёт в следующий проход")

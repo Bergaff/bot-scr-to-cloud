@@ -947,6 +947,43 @@ async def main() -> None:
     checks.append(("в первую очередь — новые и отложенные, «битый» чат с прошлой ошибки — в конец",
                    "@was_deferred" in bud_res and "@broken" not in bud_res and "@fresh0" in bud_res,
                    str(sorted(bud_res)[:4])))
+    # кэш сессии: в пачку идут только известные сессии чаты; незнакомый id не роняет пачку
+    class CachedSession:
+        def __init__(self, known): self.known = set(known)
+        def get_input_entity(self, cid):
+            if cid not in self.known:
+                raise ValueError("Could not find the input entity")
+            return ("input", cid)
+    class SessClient(BatchClient):
+        def __init__(self, known, **kw):
+            super().__init__(**kw)
+            self.session = CachedSession(known)
+        async def get_entity(self, target):
+            if isinstance(target, (list, tuple)):
+                self.batches.append(list(target))
+                return [Channel(i[1], f"Чат {i[1]}", f"u{abs(i[1])}", left=False) for i in target]
+            self.name_calls.append(target)
+            return Channel(-100999, "по имени", target.lstrip("@"), left=False)
+    sess_store = HitStore(":memory:")
+    sess_targets = [f"@s{i}" for i in range(6)]
+    monitor_module._state_put(sess_store, "account:fifth:chats", {"items": [
+        {"target": t, "status": "ok" if i % 2 == 0 else "deferred", "id": -1002000000000 - i} for i, t in enumerate(sess_targets)]})
+    sess_client = SessClient(known=[-1002000000000 - i for i in (0, 1, 2, 3)])
+    sess_res = await resolve_targets(sess_client, sess_targets, Paced(0), auto_join=False, report={}, memory=sess_store, account="fifth")
+    checks.append(("пачка по id только для чатов из кэша сессии (4 из 6), два чужих — по имени, никто не потерян",
+                   len(sess_client.batches) == 1 and len(sess_client.batches[0]) == 4
+                   and sorted(sess_client.name_calls) == ["@s4", "@s5"] and len(sess_res) == 6,
+                   f"пачка {[len(b) for b in sess_client.batches]}, по имени {sess_client.name_calls}"))
+    # очередь вращается: отложенные в прошлый раз — первыми, уже читавшиеся — после них, ошибки — в самом конце
+    rot_store = HitStore(":memory:")
+    monitor_module._state_put(rot_store, "account:fifth:chats", {"items": [
+        {"target": "@okchat", "status": "ok", "id": None}, {"target": "@later", "status": "deferred", "id": None},
+        {"target": "@bad", "status": "error", "id": None}]})
+    order_client = BatchClient()
+    await resolve_targets(order_client, ["@okchat", "@bad", "@later", "@brand"], Paced(0), auto_join=False, report={},
+                          memory=rot_store, account="fifth")
+    checks.append(("порядок разбора: отложенные и новые первыми, потом читавшиеся, ошибки в конце",
+                   order_client.name_calls == ["@later", "@brand", "@okchat", "@bad"], str(order_client.name_calls)))
     full_res = await resolve_targets(SlowClient(), bud_targets[:6], Paced(0), auto_join=False, report={},
                                      memory=bud_store, account="third", time_budget=None)
     checks.append(("без бюджета (живой режим) разбирается всё, как раньше", len(full_res) == 6, str(len(full_res))))
