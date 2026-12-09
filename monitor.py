@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
                            build_notifier, call, diff_authorizations, fetch_authorizations,
                            fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
                            join_snapshot, reading_stalled, sessions_summary,
@@ -4278,7 +4278,8 @@ async def async_main(args) -> None:
                 try:
                     resolved = await resolve_targets(client, [s_.target for s_ in monitor.sources], monitor.paced,
                                                      auto_join=args.auto_join, report=chat_report,
-                                                     memory=store, account=acc.name)
+                                                     memory=store, account=acc.name,
+                                                     time_budget=min(PREP_BUDGET_SECONDS, monitor.time_left() * 0.45))
                 finally:
                     monitor.paced.max_wait = normal_wait
                 newly_protected = record_account_chats(store, acc.name, monitor.sources, resolved, chat_report)

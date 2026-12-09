@@ -927,6 +927,29 @@ async def main() -> None:
     await resolve_targets(new_client, ["@brand_new"], Paced(0), auto_join=True, report={}, memory=pre_store, account="fourth")
     checks.append(("новый чат без записи о прошлом проходе — как раньше, по имени",
                    new_client.name_calls == ["@brand_new"] and not new_client.batches, str(new_client.name_calls)))
+    # бюджет подготовки: новые чаты в пределах бюджета, остальные откладываются — чтение не остаётся без времени
+    class SlowClient(BatchClient):
+        async def get_entity(self, target):
+            await asyncio.sleep(0.05)
+            return await BatchClient.get_entity(self, target)
+    bud_store = HitStore(":memory:")
+    monitor_module._state_put(bud_store, "account:third:chats", {"items": [
+        {"target": "@broken", "status": "error", "id": None},
+        {"target": "@was_deferred", "status": "deferred", "id": None}]})
+    bud_targets = ["@broken", "@was_deferred"] + [f"@fresh{i}" for i in range(20)]
+    bud_client, bud_rep = SlowClient(), {}
+    bud_res = await resolve_targets(bud_client, bud_targets, Paced(0), auto_join=False, report=bud_rep,
+                                    memory=bud_store, account="third", time_budget=0.2)
+    deferred_n = sum(1 for v in bud_rep.values() if v[0] == "deferred")
+    checks.append(("бюджет подготовки вышел: часть чатов откладывается, остальные разобраны, проход не ждёт всех",
+                   0 < len(bud_res) < len(bud_targets) and deferred_n == len(bud_targets) - len(bud_res),
+                   f"разобрано {len(bud_res)}, отложено {deferred_n}"))
+    checks.append(("в первую очередь — новые и отложенные, «битый» чат с прошлой ошибки — в конец",
+                   "@was_deferred" in bud_res and "@broken" not in bud_res and "@fresh0" in bud_res,
+                   str(sorted(bud_res)[:4])))
+    full_res = await resolve_targets(SlowClient(), bud_targets[:6], Paced(0), auto_join=False, report={},
+                                     memory=bud_store, account="third", time_budget=None)
+    checks.append(("без бюджета (живой режим) разбирается всё, как раньше", len(full_res) == 6, str(len(full_res))))
     # публичный чат, где аккаунт не участник: читается без вступления — тревоги нет; закрытый (без username) — как раньше
     spoken.clear()
     pub_chan = SimpleNamespace(username="vgruzii", title="Грузия", id=1, broadcast=True, megagroup=False)

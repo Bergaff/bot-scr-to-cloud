@@ -14,6 +14,7 @@ import random
 import re
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -295,6 +296,7 @@ def _request_note(memory, account: str, target: str, text: str) -> tuple[int, st
     return n, f"{text} (заявка {n} из {JOIN_REQUEST_LIMIT})"
 
 
+PREP_BUDGET_SECONDS = 130.0   # сколько секунд максимум на разбор чатов: остальное отложим, чтобы чтение началось
 PREFETCH_BATCH = 40     # сколько чатов за один запрос по id (Telegram отдаёт до 100)
 
 
@@ -516,7 +518,8 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                           auto_join: bool = False,
                           max_joins: int = MAX_JOINS_PER_PASS,
                           report: dict | None = None,
-                          memory=None, account: str = "") -> dict[str, object]:
+                          memory=None, account: str = "",
+                          time_budget: float | None = None) -> dict[str, object]:
     """'@chat' / 'https://t.me/name' / 'https://t.me/+invite' / '-100…' -> entity.
 
     С auto_join аккаунт сам вступает в чаты, где его ещё нет: по ссылке-приглашению
@@ -533,6 +536,7 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
     if report is None:
         report = {}
     joins_done = 0
+    started_at = time.monotonic()
     invite_flood = False          # Telegram посадил проверку приглашений на FloodWait: до конца прохода их не трогаем
     # Чаты, которые аккаунт уже разрешал в прошлых проходах: достаём по id пачками (один запрос на ~40 чатов), а не
     # поиском по имени/ссылке на каждый чат. Поиск идёт с паузой ~2 с на чат: 97 чатов съедали 200+ секунд и чтение
@@ -564,9 +568,20 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                         # Forbidden/Empty — чат закрыт или удалён: пусть разберёт обычный путь с понятной причиной
                         if type(item).__name__ in ("Channel", "Chat", "User"):
                             prefetched[t] = item
-    for raw in targets:
-        target = raw.strip()
-        if not target:
+    # Порядок: сначала то, что достали пачкой, новые и отложенные; чаты, которые в прошлый раз не разрешились
+    # (ошибка), — в конец, иначе одни и те же «битые» съедали бы время подготовки, а хвост списка не доходил.
+    previous: dict[str, str] = {}
+    if memory is not None and account:
+        try:
+            old = json.loads(memory.bot_state_get(f"account:{account}:chats") or "{}")
+            previous = {str(i.get("target")): str(i.get("status")) for i in old.get("items", []) if isinstance(i, dict)}
+        except Exception:  # noqa: BLE001
+            previous = {}
+    ordered = sorted((t.strip() for t in targets if t.strip()),
+                     key=lambda t: 1 if (t not in prefetched and previous.get(t) == "error") else 0)
+    for target in ordered:
+        if time_budget is not None and target not in prefetched and time.monotonic() - started_at > time_budget:
+            report[target] = ("deferred", "разбор чата отложен: время подготовки прохода вышло, дойдёт в следующий проход")
             continue
         status: tuple[str, str] = ("ok", "")
         entity = prefetched.get(target)
