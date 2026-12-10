@@ -55,7 +55,7 @@ SESSION_FATAL_KINDS = ("AuthKeyDuplicatedError", "PhoneNumberBannedError", "Sess
 HELP_LINES = [
     ("status", "общий статус: режим, аптайм, аккаунты, находки, очередь, ошибки"),
     ("accounts", "по каждому аккаунту: Telegram-id, вошёл ли, пульс, счётчик/лимит, ошибки"),
-    ("chats [аккаунт]", "к каким чатам привязан каждый аккаунт: название, Telegram-id чата, статус"),
+    ("chats [аккаунт]", "к каким чатам привязан каждый аккаунт: название, Telegram-id, статус; длинный список — полным .txt файлом"),
     ("protected", "чаты с запретом пересылки и копирования среди подписок аккаунтов"),
     ("stats [N]", "статистика за N дней (по умолчанию 7)"),
     ("report", "прислать файл stats.txt документом"),
@@ -1145,7 +1145,7 @@ class BotPanel:
             pieces.append(f"ошибок за сутки {errors}")
         return "   " + " · ".join(pieces)
 
-    def cmd_chats(self, account: str = "") -> str:
+    def cmd_chats(self, account: str = "") -> str | Answer:
         """Какой аккаунт к каким чатам привязан: название, Telegram-id чата и статус."""
         want = (account or "").strip().lower()
         views = [view for view in self.known_accounts() if not want or view.name.lower() == want]
@@ -1190,7 +1190,7 @@ class BotPanel:
             for item in sorted(items, key=lambda x: (x.get("status") != "ok", str(x.get("title") or x.get("target")))):
                 status = str(item.get("status") or "")
                 mark = icons.get(status, "•")
-                title = str(item.get("title") or item.get("target") or "?")[:40]
+                title = str(item.get("title") or item.get("target") or "?")
                 chat_id = item.get("id")
                 row = f"  {mark} {title}" + (" 🔒" if item.get("protected") else "") \
                     + (f" · {chat_id}" if chat_id else " · id н/д")
@@ -1202,7 +1202,21 @@ class BotPanel:
         if any(item.get("protected") for view in views
                for item in self._state_json(f"account:{view.name}:chats").get("items", []) if isinstance(item, dict)):
             lines += ["", "🔒 — в чате запрещена пересылка: находки приходят текстом со ссылкой. Все такие чаты: /protected"]
-        return truncate("\n".join(lines), self.message_limit, hint="/chats <аккаунт>")
+        full_text = "\n".join(lines)
+        if len(full_text) <= self.message_limit:
+            return full_text
+        account_slug = "-".join(view.name for view in views) or "all"
+        account_slug = re.sub(r"[^\w-]+", "-", account_slug, flags=re.UNICODE).strip("-") or "all"
+        filename = f"chats-{account_slug}.txt"
+        path = Path(self.stats_file).parent / filename
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(full_text, encoding="utf-8")
+        except Exception as exc:                            # noqa: BLE001
+            self._log_error("chats_export", f"{type(exc).__name__}: {exc}")
+            return truncate(full_text, self.message_limit, hint="файл TXT не удалось создать")
+        return Answer(text=truncate(full_text, self.message_limit, hint=f"{filename} во вложении"),
+                      documents=[str(path)])
 
     def cmd_security(self, account: str = "") -> str:
         """Сеансы аккаунта (устройство, приложение, IP, страна), отпечаток ключа сессии и когда радар был в аккаунте."""

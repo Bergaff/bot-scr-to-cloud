@@ -877,6 +877,30 @@ async def main() -> None:
                    "-1001111111111" in chats_text and "Граница Польша" in chats_text
                    and "ждёт одобрения админа" in chats_text and "id 8125160821" in chats_text
                    and "вступление отложено" in chats_text and "читается 2 из 3" in chats_text, ""))
+    long_chats_store = HitStore(":memory:")
+    long_items = [{"target": f"@archive{i:03d}", "title": f"Группа {i:03d} " + "Полное название " * 4,
+                   "id": -1003000000000 - i, "status": "ok", "note": ""} for i in range(80)]
+    long_chats_store.bot_state_set("account:third:chats", json.dumps(
+        {"ts": NOW.isoformat(), "items": long_items}, ensure_ascii=False))
+    long_clock = FakeClock()
+    long_transport = FakeTransport(long_clock)
+    long_panel = BotPanel(long_chats_store, chat_id=OWNER, transport=long_transport,
+                          accounts=[AccountView(name="third", chats=len(long_items))],
+                          stats_file=str(WORKDIR / "exports" / "stats.txt"), message_limit=700,
+                          clock=long_clock, sleep=long_clock.sleep)
+    long_answer = await long_panel.handle_update(update(301, "/chats third"))
+    exported_path = Path(long_answer.documents[0]) if long_answer and long_answer.documents else Path()
+    exported_text = exported_path.read_text(encoding="utf-8") if exported_path.is_file() else ""
+    last_title = long_items[-1]["title"]
+    all_rows_exported = all(str(item["id"]) in exported_text and item["title"] in exported_text
+                            for item in long_items)
+    checks.append(("длинный /chats автоматически отправляет полный UTF-8 TXT документом, не теряя строки",
+                   long_answer is not None and len(long_answer.text) <= 700
+                   and "chats-third.txt во вложении" in long_answer.text
+                   and exported_path.suffix == ".txt" and exported_text.startswith("🔗 Привязка")
+                   and all_rows_exported and last_title in exported_text and len(long_transport.sent) == 1
+                   and long_transport.docs == [(long_clock(), str(exported_path))],
+                   f"ответ {len(long_answer.text)} символов, файл {exported_path.name}, все 80 строк: {all_rows_exported}, документов отправлено {len(long_transport.docs)}"))
     checks.append(("/chats: у вышедшего аккаунта чаты помечены «не вошёл»",
                    "аккаунт не вошёл (AuthKeyDuplicatedError)" in chats_text and "-1002222222222" in chats_text, ""))
     only_second = acc_panel.dispatch("/chats second").text
