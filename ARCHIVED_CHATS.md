@@ -1,7 +1,8 @@
 # Архив чатов
 
-Сюда записываются чаты, которые убрали из `sources.yaml`, потому что от них не было толка. Чат не удаляется бесследно:
-здесь остаётся, что это за чат, с какого аккаунта он читался, сколько прочитано и найдено, и почему его убрали.
+Сюда записываются чаты, которые по решению пользователя убрали из `sources.yaml` — из-за нулевой отдачи, технических ошибок
+или по другим причинам. Чат не удаляется бесследно: здесь остаются название, аккаунт, доступные метрики и причина снятия.
+Если в отчёте метрик нет, указано `н/д` — это не означает нулевые значения.
 
 **Правило для ассистента:** если просят добавить чат (или ссылку на него), сначала сверь его с разделом «В архиве».
 Если чат там есть — не добавляй молча, а скажи пользователю: «этот чат уже был, вот с какими цифрами, выхлопа не было», —
@@ -11,6 +12,8 @@
 Статистика ведётся с 28.09.2026. Цифры — на дату в строке (20.11.2026, 30.11.2026, 07.12.2026, 09.12.2026).
 
 ## В архиве
+
+Технически не разрешившиеся чаты ниже убраны по прямой просьбе пользователя на основании приложенного `/chats third`. Команда не содержит метрик прочитано/найдено, поэтому указано `н/д` (это не нули и не оценка пользы). В отчёте 59 отложенных чатов оставлены в конфиге.
 
 | чат | название | аккаунт | прочитано | найдено | дата | причина |
 |---|---|---|---|---|---|---|
@@ -358,6 +361,21 @@
 | @vlars_chat | vlars_chat (направление) | fourth | 115 | 0 | 09.12.2026 | Добавлен 07.12: чат живой (прочитано 115), но находок 0 |
 | @Doroga_12 | Doroga_12 (дорога) | third | 224 | 0 | 09.12.2026 | Добавлен 07.12: чат живой (прочитано 224), но находок 0 |
 | @turkey_stambul_antalia | Турция (Стамбул, Анталья) | fourth | 212 | 0 | 09.12.2026 | Добавлен 07.12: чат живой (прочитано 212), но находок 0 |
+
+| @MontenegroBeograd | MontenegroBeograd (Европа и прочее) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "montenegrobeograd" as username; убран из sources.yaml по просьбе пользователя |
+| @OSriLanka | OSriLanka (Азия) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "osrilanka" as username; убран из sources.yaml по просьбе пользователя |
+| @Transfer_Antalya7 | Transfer_Antalya7 (трансфер) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "transfer_antalya7" as username; убран из sources.yaml по просьбе пользователя |
+| @drugayaturtsiya1 | drugayaturtsiya1 (направление) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "drugayaturtsiya1" as username; убран из sources.yaml по просьбе пользователя |
+| @kzncheb1621 | kzncheb1621 (дорога) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "kzncheb1621" as username; убран из sources.yaml по просьбе пользователя |
+| @mitfahrgelegenheit_russland | mitfahrgelegenheit_russland (попутчики) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "mitfahrgelegenheit_russland" as username; убран из sources.yaml по просьбе пользователя |
+| @trips_ge | trips_ge (Грузия/Армения/Азербайджан) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "trips_ge" as username; убран из sources.yaml по просьбе пользователя |
+| @Nyachang_Danang_Fukuok | Вьетнам (Нячанг, Дананг, Фукуок) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "nyachang_danang_fukuok" as username; убран из sources.yaml по просьбе пользователя |
+| @dubai_OFFMAP | Дубай (OFFMAP) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "dubai_offmap" as username; убран из sources.yaml по просьбе пользователя |
+| @Capetown_OFFMAP | Кейптаун (OFFMAP) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "capetown_offmap" as username; убран из sources.yaml по просьбе пользователя |
+| @Kipr_Pafos_Larnaka | Кипр (Пафос, Ларнака) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "kipr_pafos_larnaka" as username; убран из sources.yaml по просьбе пользователя |
+| @China_OFFMAP | Китай (OFFMAP) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: ValueError: No user has "china_offmap" as username; убран из sources.yaml по просьбе пользователя |
+| https://t.me/+TwXD2yUCz11lZmEy | Непал (приватный чат) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: FrozenMethodInvalidError (не разрешился приватный чат); убран из sources.yaml по просьбе пользователя |
+| https://t.me/+8AsA4TZt-nk5YTBi | ОАЭ (приватный чат) | third | н/д | н/д | 10.12 11:34 (снимок, год не указан) | /chats third: FrozenMethodInvalidError (не разрешился приватный чат); убран из sources.yaml по просьбе пользователя |
 
 ## Кандидаты (ещё в `sources.yaml`, ждут решения пользователя)
 

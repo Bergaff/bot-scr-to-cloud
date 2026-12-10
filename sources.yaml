@@ -650,23 +650,9 @@ sources:
     min_score: 5
     catchup: 30
 
-  - target: "https://t.me/+TwXD2yUCz11lZmEy"
-    title: "Непал (приватный чат)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 30
-
   - target: "https://t.me/+B_TAA-51Mw43YTQ6"
     title: "Норвегия (приватный чат)"
     account: sixth
-    profile: chat
-    min_score: 5
-    catchup: 30
-
-  - target: "https://t.me/+8AsA4TZt-nk5YTBi"
-    title: "ОАЭ (приватный чат)"
-    account: third
     profile: chat
     min_score: 5
     catchup: 30
@@ -923,13 +909,6 @@ sources:
   - target: "@poputchikichita"
     title: "poputchikichita (попутчики)"
     account: sixth
-    profile: chat
-    min_score: 5
-    catchup: 30
-
-  - target: "@mitfahrgelegenheit_russland"
-    title: "mitfahrgelegenheit_russland (попутчики)"
-    account: third
     profile: chat
     min_score: 5
     catchup: 30
@@ -1469,13 +1448,6 @@ sources:
     min_score: 5
     catchup: 30
 
-  - target: "@trips_ge"
-    title: "trips_ge (Грузия/Армения/Азербайджан)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 30
-
   - target: "@tashkentrus"
     title: "tashkentrus (Средняя Азия)"
     account: fourth
@@ -1493,13 +1465,6 @@ sources:
   - target: "@serbian_chat"
     title: "serbian_chat (Европа и прочее)"
     account: fifth
-    profile: chat
-    min_score: 5
-    catchup: 30
-
-  - target: "@MontenegroBeograd"
-    title: "MontenegroBeograd (Европа и прочее)"
-    account: third
     profile: chat
     min_score: 5
     catchup: 30
@@ -1577,13 +1542,6 @@ sources:
   - target: "@srilankago"
     title: "srilankago (Азия)"
     account: sixth
-    profile: chat
-    min_score: 5
-    catchup: 30
-
-  - target: "@OSriLanka"
-    title: "OSriLanka (Азия)"
-    account: third
     profile: chat
     min_score: 5
     catchup: 30
@@ -1780,13 +1738,6 @@ sources:
     min_score: 5
     catchup: 30
 
-  - target: "@Transfer_Antalya7"
-    title: "Transfer_Antalya7 (трансфер)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 30
-
   - target: "@transfer_dalaman"
     title: "transfer_dalaman (трансфер)"
     account: fourth
@@ -1888,13 +1839,6 @@ sources:
   - target: "@marmarischat"
     title: "marmarischat (направление)"
     account: sixth
-    profile: chat
-    min_score: 5
-    catchup: 30
-
-  - target: "@drugayaturtsiya1"
-    title: "drugayaturtsiya1 (направление)"
-    account: third
     profile: chat
     min_score: 5
     catchup: 30
@@ -2249,13 +2193,6 @@ sources:
     min_score: 5
     catchup: 30
 
-  - target: "@kzncheb1621"
-    title: "kzncheb1621 (дорога)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 30
-
   - target: "@Kznchistcar716"
     title: "Kznchistcar716 (дорога)"
     account: fourth
@@ -2474,13 +2411,6 @@ sources:
     min_score: 5
     catchup: 20
 
-  - target: "@Kipr_Pafos_Larnaka"
-    title: "Кипр (Пафос, Ларнака)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 20
-
   - target: "@czech_granitsa"
     title: "Чехия"
     account: third
@@ -2495,13 +2425,6 @@ sources:
     min_score: 5
     catchup: 20
 
-  - target: "@Nyachang_Danang_Fukuok"
-    title: "Вьетнам (Нячанг, Дананг, Фукуок)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 20
-
   - target: "@bali_ubud_changu"
     title: "Бали (Убуд, Чангу)"
     account: third
@@ -2511,13 +2434,6 @@ sources:
 
   - target: "@Goa_arambol1"
     title: "Гоа (Арамболь)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 20
-
-  - target: "@China_OFFMAP"
-    title: "Китай (OFFMAP)"
     account: third
     profile: chat
     min_score: 5
@@ -2539,21 +2455,6 @@ sources:
 
   - target: "@turtsia_OFFMAP"
     title: "Турция (OFFMAP)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 20
-
-  - target: "@dubai_OFFMAP"
-    title: "Дубай (OFFMAP)"
-    account: third
-    profile: chat
-    min_score: 5
-    catchup: 20
-
-
-  - target: "@Capetown_OFFMAP"
-    title: "Кейптаун (OFFMAP)"
     account: third
     profile: chat
     min_score: 5

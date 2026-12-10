@@ -7,7 +7,7 @@
 |---|---|---|
 | main | 18 | 1 |
 | second | 26 | 5 |
-| third | 90 | 6 |
+| third | 76 | 4 |
 | fourth | 87 | 21 |
 | fifth | 69 | 6 |
 | sixth | 65 | 18 |
@@ -66,100 +66,86 @@
 | 25 | Чехия (инфо-чат) | https://t.me/czech_info_chat2 | 5 |
 | 26 | Япония (чат) | https://t.me/wrenjapanchat | 5 |
 
-## third — 90 чатов
+## third — 76 чатов
 
 | # | чат | ссылка | порог |
 |---|---|---|---|
 | 1 | Камбоджа (приватный чат) 🔑 | https://t.me/+0CF3_0Rr15I3Y2Uy | 5 |
 | 2 | Кипр (приватный чат) 🔑 | https://t.me/+lu6a_O7eITEwMmEy | 5 |
 | 3 | Маврикий (приватный чат) 🔑 | https://t.me/+iVaiJserqqNkNTc6 | 5 |
-| 4 | Непал (приватный чат) 🔑 | https://t.me/+TwXD2yUCz11lZmEy | 5 |
-| 5 | ОАЭ (приватный чат) 🔑 | https://t.me/+8AsA4TZt-nk5YTBi | 5 |
-| 6 | Франция (приватный чат) 🔑 | https://t.me/+zekEJsZLwgQ0OGIy | 5 |
-| 7 | anapavoz (дорога) | https://t.me/anapavoz | 5 |
-| 8 | astra_poputka (попутчики) | https://t.me/astra_poputka | 5 |
-| 9 | Barnaultransportcnat (трансфер) | https://t.me/Barnaultransportcnat | 5 |
-| 10 | BELARUS_LETIM (Европа и прочее) | https://t.me/BELARUS_LETIM | 5 |
-| 11 | berlinkaliningrad (попутчики) | https://t.me/berlinkaliningrad | 5 |
-| 12 | dahab_life (Египет) | https://t.me/dahab_life | 5 |
-| 13 | dme_am (направление) | https://t.me/dme_am | 5 |
-| 14 | drugayaturtsiya1 (направление) | https://t.me/drugayaturtsiya1 | 5 |
-| 15 | dubaipoputi (попутчики) | https://t.me/dubaipoputi | 5 |
-| 16 | edemvbg (дорога) | https://t.me/edemvbg | 5 |
-| 17 | forum_nepal (направление) | https://t.me/forum_nepal | 5 |
-| 18 | IzhevskKazan (дорога) | https://t.me/IzhevskKazan | 5 |
-| 19 | kemer_turkey (направление) | https://t.me/kemer_turkey | 5 |
-| 20 | kenig_tur_chat (дорога) | https://t.me/kenig_tur_chat | 5 |
-| 21 | kld_lt_chat (направление) | https://t.me/kld_lt_chat | 5 |
-| 22 | kyrgyzstan_to_usa (направление) | https://t.me/kyrgyzstan_to_usa | 5 |
-| 23 | kzncheb1621 (дорога) | https://t.me/kzncheb1621 | 5 |
-| 24 | mahnem_dubai (направление) | https://t.me/mahnem_dubai | 5 |
-| 25 | mahnem_egypt (направление) | https://t.me/mahnem_egypt | 5 |
-| 26 | Maldives_Kingdom_forum (направление) | https://t.me/Maldives_Kingdom_forum | 5 |
-| 27 | meetlaraantalya (направление) | https://t.me/meetlaraantalya | 5 |
-| 28 | minskbialystok (попутчики) | https://t.me/minskbialystok | 5 |
-| 29 | mitfahrgelegenheit_russland (попутчики) | https://t.me/mitfahrgelegenheit_russland | 5 |
-| 30 | MontenegroBeograd (Европа и прочее) | https://t.me/MontenegroBeograd | 5 |
-| 31 | murmanskdrive (дорога) | https://t.me/murmanskdrive | 5 |
-| 32 | norway_chats (направление) | https://t.me/norway_chats | 5 |
-| 33 | OSriLanka (Азия) | https://t.me/OSriLanka | 5 |
-| 34 | ostashkov_ne_spit_chat (дорога) | https://t.me/ostashkov_ne_spit_chat | 5 |
-| 35 | phuket_chat1 (Таиланд) | https://t.me/phuket_chat1 | 5 |
-| 36 | phuket_connect (Таиланд) | https://t.me/phuket_connect | 5 |
-| 37 | poezdkinn (дорога) | https://t.me/poezdkinn | 5 |
-| 38 | poputchik_turkey (попутчики) | https://t.me/poputchik_turkey | 5 |
-| 39 | poputchiki_askino (попутчики) | https://t.me/poputchiki_askino | 5 |
-| 40 | poputchiki_prim25 (попутчики) | https://t.me/poputchiki_prim25 | 5 |
-| 41 | poputchikiIlekOren (попутчики) | https://t.me/poputchikiIlekOren | 5 |
-| 42 | poputci (попутчики) | https://t.me/poputci | 5 |
-| 43 | poputi_tailand (попутчики) | https://t.me/poputi_tailand | 5 |
-| 44 | poputka64 (попутчики) | https://t.me/poputka64 | 5 |
-| 45 | poputka_HN (попутчики) | https://t.me/poputka_HN | 5 |
-| 46 | poputka_lysva (попутчики) | https://t.me/poputka_lysva | 5 |
-| 47 | popytkam (попутчики) | https://t.me/popytkam | 5 |
-| 48 | Sharmelsheih_Egipet (Египет) | https://t.me/Sharmelsheih_Egipet | 5 |
-| 49 | Shri_Lanka_RU (Азия) | https://t.me/Shri_Lanka_RU | 5 |
-| 50 | telecar_tver (попутчики) | https://t.me/telecar_tver | 5 |
-| 51 | Transfer_Antalya7 (трансфер) | https://t.me/Transfer_Antalya7 | 5 |
-| 52 | transport_of_Gomel (трансфер) | https://t.me/transport_of_Gomel | 5 |
-| 53 | trips_ge (Грузия/Армения/Азербайджан) | https://t.me/trips_ge | 5 |
-| 54 | Tula_Transfer (трансфер) | https://t.me/Tula_Transfer | 5 |
-| 55 | Vetnamw (направление) | https://t.me/Vetnamw | 5 |
-| 56 | voditelchat53 (дорога) | https://t.me/voditelchat53 | 5 |
-| 57 | vse_svoi_cairo (Египет) | https://t.me/vse_svoi_cairo | 5 |
-| 58 | vyezd_v_argentina (выезд) | https://t.me/vyezd_v_argentina | 5 |
-| 59 | vyezd_v_armenia (выезд) | https://t.me/vyezd_v_armenia | 5 |
-| 60 | vyezd_v_azebaidzhan (выезд) | https://t.me/vyezd_v_azebaidzhan | 5 |
-| 61 | vyezd_v_belarus (выезд) | https://t.me/vyezd_v_belarus | 5 |
-| 62 | vyezd_v_kyrgyzstan (выезд) | https://t.me/vyezd_v_kyrgyzstan | 5 |
-| 63 | vyezd_v_montenegro (выезд) | https://t.me/vyezd_v_montenegro | 5 |
-| 64 | vyezd_v_serbia (выезд) | https://t.me/vyezd_v_serbia | 5 |
-| 65 | vyezd_vo_viet_nam (выезд) | https://t.me/vyezd_vo_viet_nam | 5 |
-| 66 | Австрия | https://t.me/austria_granitsa | 5 |
-| 67 | Англия | https://t.me/anglia_granitsa | 5 |
-| 68 | Бали (Убуд, Чангу) | https://t.me/bali_ubud_changu | 5 |
-| 69 | Бангкок | https://t.me/bangkok111 | 5 |
-| 70 | В Краснодар (юг России, попутчики; канал) | https://t.me/sssro2 | 5 |
-| 71 | Вам Крым (поездки, попутчики; канал) | https://t.me/vamkrm | 5 |
-| 72 | Вьетнам (Нячанг, Дананг, Фукуок) | https://t.me/Nyachang_Danang_Fukuok | 5 |
-| 73 | Германия | https://t.me/germany_granitsa | 5 |
-| 74 | Гоа (Арамболь) | https://t.me/Goa_arambol1 | 5 |
-| 75 | Грузия и Армения (поездки, попутчики; канал) | https://t.me/vgruzii | 5 |
-| 76 | Дубай (OFFMAP) | https://t.me/dubai_OFFMAP | 5 |
-| 77 | Египет (Хургада) | https://t.me/egypt_hurgada | 5 |
-| 78 | Испания | https://t.me/spain_granitsa | 5 |
-| 79 | К Москве (поездки, водители, попутчики; канал) | https://t.me/kmoskve | 5 |
-| 80 | Кейптаун (OFFMAP) | https://t.me/Capetown_OFFMAP | 5 |
-| 81 | Кипр (Пафос, Ларнака) | https://t.me/Kipr_Pafos_Larnaka | 5 |
-| 82 | Китай (OFFMAP) | https://t.me/China_OFFMAP | 5 |
-| 83 | Литва | https://t.me/lithuania_granitsa | 5 |
-| 84 | Отвезут (водители, попутчики, посылки) | https://t.me/otvezut | 5 |
-| 85 | Португалия | https://t.me/portugal_granitsa | 5 |
-| 86 | Сербия | https://t.me/serbia_granitsa | 5 |
-| 87 | Турция (OFFMAP) | https://t.me/turtsia_OFFMAP | 5 |
-| 88 | Черногория (Бар) | https://t.me/montenegro_bar1 | 5 |
-| 89 | Чехия | https://t.me/czech_granitsa | 5 |
-| 90 | Шри-Ланка (Унаватуна) | https://t.me/shri_lanka_Unavatuna | 5 |
+| 4 | Франция (приватный чат) 🔑 | https://t.me/+zekEJsZLwgQ0OGIy | 5 |
+| 5 | anapavoz (дорога) | https://t.me/anapavoz | 5 |
+| 6 | astra_poputka (попутчики) | https://t.me/astra_poputka | 5 |
+| 7 | Barnaultransportcnat (трансфер) | https://t.me/Barnaultransportcnat | 5 |
+| 8 | BELARUS_LETIM (Европа и прочее) | https://t.me/BELARUS_LETIM | 5 |
+| 9 | berlinkaliningrad (попутчики) | https://t.me/berlinkaliningrad | 5 |
+| 10 | dahab_life (Египет) | https://t.me/dahab_life | 5 |
+| 11 | dme_am (направление) | https://t.me/dme_am | 5 |
+| 12 | dubaipoputi (попутчики) | https://t.me/dubaipoputi | 5 |
+| 13 | edemvbg (дорога) | https://t.me/edemvbg | 5 |
+| 14 | forum_nepal (направление) | https://t.me/forum_nepal | 5 |
+| 15 | IzhevskKazan (дорога) | https://t.me/IzhevskKazan | 5 |
+| 16 | kemer_turkey (направление) | https://t.me/kemer_turkey | 5 |
+| 17 | kenig_tur_chat (дорога) | https://t.me/kenig_tur_chat | 5 |
+| 18 | kld_lt_chat (направление) | https://t.me/kld_lt_chat | 5 |
+| 19 | kyrgyzstan_to_usa (направление) | https://t.me/kyrgyzstan_to_usa | 5 |
+| 20 | mahnem_dubai (направление) | https://t.me/mahnem_dubai | 5 |
+| 21 | mahnem_egypt (направление) | https://t.me/mahnem_egypt | 5 |
+| 22 | Maldives_Kingdom_forum (направление) | https://t.me/Maldives_Kingdom_forum | 5 |
+| 23 | meetlaraantalya (направление) | https://t.me/meetlaraantalya | 5 |
+| 24 | minskbialystok (попутчики) | https://t.me/minskbialystok | 5 |
+| 25 | murmanskdrive (дорога) | https://t.me/murmanskdrive | 5 |
+| 26 | norway_chats (направление) | https://t.me/norway_chats | 5 |
+| 27 | ostashkov_ne_spit_chat (дорога) | https://t.me/ostashkov_ne_spit_chat | 5 |
+| 28 | phuket_chat1 (Таиланд) | https://t.me/phuket_chat1 | 5 |
+| 29 | phuket_connect (Таиланд) | https://t.me/phuket_connect | 5 |
+| 30 | poezdkinn (дорога) | https://t.me/poezdkinn | 5 |
+| 31 | poputchik_turkey (попутчики) | https://t.me/poputchik_turkey | 5 |
+| 32 | poputchiki_askino (попутчики) | https://t.me/poputchiki_askino | 5 |
+| 33 | poputchiki_prim25 (попутчики) | https://t.me/poputchiki_prim25 | 5 |
+| 34 | poputchikiIlekOren (попутчики) | https://t.me/poputchikiIlekOren | 5 |
+| 35 | poputci (попутчики) | https://t.me/poputci | 5 |
+| 36 | poputi_tailand (попутчики) | https://t.me/poputi_tailand | 5 |
+| 37 | poputka64 (попутчики) | https://t.me/poputka64 | 5 |
+| 38 | poputka_HN (попутчики) | https://t.me/poputka_HN | 5 |
+| 39 | poputka_lysva (попутчики) | https://t.me/poputka_lysva | 5 |
+| 40 | popytkam (попутчики) | https://t.me/popytkam | 5 |
+| 41 | Sharmelsheih_Egipet (Египет) | https://t.me/Sharmelsheih_Egipet | 5 |
+| 42 | Shri_Lanka_RU (Азия) | https://t.me/Shri_Lanka_RU | 5 |
+| 43 | telecar_tver (попутчики) | https://t.me/telecar_tver | 5 |
+| 44 | transport_of_Gomel (трансфер) | https://t.me/transport_of_Gomel | 5 |
+| 45 | Tula_Transfer (трансфер) | https://t.me/Tula_Transfer | 5 |
+| 46 | Vetnamw (направление) | https://t.me/Vetnamw | 5 |
+| 47 | voditelchat53 (дорога) | https://t.me/voditelchat53 | 5 |
+| 48 | vse_svoi_cairo (Египет) | https://t.me/vse_svoi_cairo | 5 |
+| 49 | vyezd_v_argentina (выезд) | https://t.me/vyezd_v_argentina | 5 |
+| 50 | vyezd_v_armenia (выезд) | https://t.me/vyezd_v_armenia | 5 |
+| 51 | vyezd_v_azebaidzhan (выезд) | https://t.me/vyezd_v_azebaidzhan | 5 |
+| 52 | vyezd_v_belarus (выезд) | https://t.me/vyezd_v_belarus | 5 |
+| 53 | vyezd_v_kyrgyzstan (выезд) | https://t.me/vyezd_v_kyrgyzstan | 5 |
+| 54 | vyezd_v_montenegro (выезд) | https://t.me/vyezd_v_montenegro | 5 |
+| 55 | vyezd_v_serbia (выезд) | https://t.me/vyezd_v_serbia | 5 |
+| 56 | vyezd_vo_viet_nam (выезд) | https://t.me/vyezd_vo_viet_nam | 5 |
+| 57 | Австрия | https://t.me/austria_granitsa | 5 |
+| 58 | Англия | https://t.me/anglia_granitsa | 5 |
+| 59 | Бали (Убуд, Чангу) | https://t.me/bali_ubud_changu | 5 |
+| 60 | Бангкок | https://t.me/bangkok111 | 5 |
+| 61 | В Краснодар (юг России, попутчики; канал) | https://t.me/sssro2 | 5 |
+| 62 | Вам Крым (поездки, попутчики; канал) | https://t.me/vamkrm | 5 |
+| 63 | Германия | https://t.me/germany_granitsa | 5 |
+| 64 | Гоа (Арамболь) | https://t.me/Goa_arambol1 | 5 |
+| 65 | Грузия и Армения (поездки, попутчики; канал) | https://t.me/vgruzii | 5 |
+| 66 | Египет (Хургада) | https://t.me/egypt_hurgada | 5 |
+| 67 | Испания | https://t.me/spain_granitsa | 5 |
+| 68 | К Москве (поездки, водители, попутчики; канал) | https://t.me/kmoskve | 5 |
+| 69 | Литва | https://t.me/lithuania_granitsa | 5 |
+| 70 | Отвезут (водители, попутчики, посылки) | https://t.me/otvezut | 5 |
+| 71 | Португалия | https://t.me/portugal_granitsa | 5 |
+| 72 | Сербия | https://t.me/serbia_granitsa | 5 |
+| 73 | Турция (OFFMAP) | https://t.me/turtsia_OFFMAP | 5 |
+| 74 | Черногория (Бар) | https://t.me/montenegro_bar1 | 5 |
+| 75 | Чехия | https://t.me/czech_granitsa | 5 |
+| 76 | Шри-Ланка (Унаватуна) | https://t.me/shri_lanka_Unavatuna | 5 |
 
 ## fourth — 87 чатов
 
