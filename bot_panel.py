@@ -1165,8 +1165,23 @@ class BotPanel:
                 head += f" · {me.get('name') or ''}" + (f" @{me['username']}" if me.get("username") else "")
                 head += f" · id {me['id']}"
             ok_count = sum(1 for item in items if item.get("status") == "ok")
+            # /accounts считает сущности, реально переданные в чтение (monitor.meta). Это может включать
+            # публичный чат со статусом «⏳» из-за очереди вступления: он всё равно читается без членства.
+            # Берём тот же счётчик только если health относится к текущему списку чатов; иначе — fallback на ok.
+            health = self._state_json(f"account:{view.name}:reads")
+            read_count = ok_count
+            try:
+                health_total = int(health.get("chats", -1))
+                health_resolved = int(health.get("resolved", -1))
+                health_is_current = (health_total == len(items) and 0 <= health_resolved <= len(items)
+                                     and str(health.get("ts") or "") >= str(data.get("ts") or "")
+                                     and login.get("ok") is not False)
+                if health_is_current:
+                    read_count = health_resolved
+            except (TypeError, ValueError):
+                pass
             lines.append("")
-            lines.append(f"{head} · читается {ok_count} из {len(items)}")
+            lines.append(f"{head} · читается {read_count} из {len(items)}")
             if login.get("ok") is False:
                 lines.append(f"  ❌ аккаунт не вошёл ({login.get('kind') or '?'}) — чаты ниже не читаются")
             if not items:

@@ -974,6 +974,36 @@ async def main() -> None:
                    len(sess_client.batches) == 1 and len(sess_client.batches[0]) == 4
                    and sorted(sess_client.name_calls) == ["@s4", "@s5"] and len(sess_res) == 6,
                    f"пачка {[len(b) for b in sess_client.batches]}, по имени {sess_client.name_calls}"))
+    # Если username перестал разрешаться, но сохранённый id/access_hash есть в session cache,
+    # разрешаем прежний чат по id — не превращаем его в постоянную ValueError.
+    class ErrorByNameClient(SessClient):
+        async def get_entity(self, target):
+            if isinstance(target, (list, tuple)):
+                return await super().get_entity(target)
+            self.name_calls.append(target)
+            raise ValueError(f'No user has "{target.lstrip("@")}" as username')
+    stale_id = -1002000000999
+    stale_store = HitStore(":memory:")
+    monitor_module._state_put(stale_store, "account:third:chats", {"items": [
+        {"target": "@renamed", "status": "error", "id": stale_id}]})
+    stale_client, stale_report = ErrorByNameClient(known=[stale_id]), {}
+    stale_res = await resolve_targets(stale_client, ["@renamed"], Paced(0), auto_join=False,
+                                      report=stale_report, memory=stale_store, account="third")
+    checks.append(("ошибка username с сохранённым id: чат повторно находится по кэшу сессии",
+                   "@renamed" in stale_res and stale_report.get("@renamed", ())[0] == "ok"
+                   and not stale_client.name_calls and len(stale_client.batches) == 1,
+                   str(stale_report)))
+    class NotOccupiedClient(BatchClient):
+        async def get_entity(self, target):
+            if isinstance(target, (list, tuple)):
+                return await super().get_entity(target)
+            self.name_calls.append(target)
+            raise ValueError(f'No user has "{target.lstrip("@")}" as username')
+    detail_client, detail_report = NotOccupiedClient(), {}
+    await resolve_targets(detail_client, ["@unoccupied"], Paced(0), auto_join=False, report=detail_report)
+    checks.append(("/chats сохраняет понятное пояснение к ValueError username",
+                   "ValueError" in detail_report["@unoccupied"][1]
+                   and "No user has" in detail_report["@unoccupied"][1], detail_report["@unoccupied"][1]))
     # очередь вращается: отложенные в прошлый раз — первыми, уже читавшиеся — после них, ошибки — в самом конце
     rot_store = HitStore(":memory:")
     monitor_module._state_put(rot_store, "account:fifth:chats", {"items": [
@@ -2736,6 +2766,18 @@ async def main() -> None:
                        '"--tg-commands", choices=("auto", "on", "off")' in mon_src, ""))
         checks.append(("длительность прохода пишется в базу — /cost считает от неё",
                        'store.bot_state_set("pass:last_seconds"' in mon_src, ""))
+        version_store = monitor_module.HitStore(":memory:")
+        version_transport = _FakeTransport([
+            {"update_id": 20, "message": {"chat": {"id": 999888777}, "text": "/version"}},
+        ])
+        version_source = monitor_module.Source(target="@demo", title="Демо", account="main")
+        version_account = SimpleNamespace(name="main", session="monitor_session", forward={"max_per_day": 180})
+        version_answered = await monitor_module.answer_pending_commands(
+            version_store, [version_account], transport=version_transport,
+            buckets={"main": [version_source]}, sources=[version_source])
+        checks.append(("/version в коротком проходе показывает реальное число чатов из конфига",
+                       version_answered == 1 and any("чатов 1" in text for text in version_transport.sent),
+                       version_transport.sent[0].splitlines()[2] if version_transport.sent else "нет ответа"))
         checks.append(("сбой бота не роняет проход (команды в отдельном try)",
                        "команды из Telegram не обработаны" in mon_src, ""))
     finally:
@@ -2815,7 +2857,7 @@ async def main() -> None:
                    and "def tg_commands_reason" in mon_src, ""))
 
     # команды бота разбираются ДО чтения чатов: оборванный проход не должен глушить бота
-    first_call = mon_src.find('handle_tg_commands(args, store, accounts, label="в начале прохода")')
+    first_call = mon_src.find('handle_tg_commands(args, store, accounts, label="в начале прохода",')
     login_loop = mon_src.find("runners: list[tuple[AccountConfig, object, Monitor]] = []")
     checks.append(("команды бота разбираются до входа в аккаунты: сломанная сессия их не глушит",
                    0 < first_call < login_loop, f"{first_call} < {login_loop}"))

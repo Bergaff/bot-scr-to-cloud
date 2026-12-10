@@ -301,14 +301,19 @@ PREFETCH_BATCH = 40     # сколько чатов за один запрос �
 
 
 def _known_chat_ids(memory, account: str) -> dict[str, int]:
-    """{цель: id чата} из записи «чаты аккаунта» прошлого прохода — только те, что тогда читались (статус ok)."""
+    """{цель: id чата} из прошлого отчёта: ok/deferred и error с сохранённым id.
+
+    Ошибка разрешения username не всегда означает, что сам чат недоступен: username мог
+    измениться, а Telegram-id и access_hash ещё есть в кэше сессии. Такие error-цели можно
+    попробовать по сохранённому id; без записи в кэше сессии они пойдут обычным путём.
+    """
     if memory is None or not account:
         return {}
     out: dict[str, int] = {}
     try:
         data = json.loads(memory.bot_state_get(f"account:{account}:chats") or "{}")
         for item in data.get("items", []):
-            if isinstance(item, dict) and item.get("status") in ("ok", "deferred") and item.get("id") is not None \
+            if isinstance(item, dict) and item.get("status") in ("ok", "deferred", "error") and item.get("id") is not None \
                     and item.get("target"):
                 out[str(item["target"])] = int(item["id"])
     except Exception:  # noqa: BLE001
@@ -557,6 +562,8 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
             items: list = list(known_ids.items())
             # Достаём пачкой только те чаты, чей access_hash лежит в кэше сессии. Один незнакомый id роняет всю пачку
             # (Telethon лезет за ним в сеть и кончает ValueError) — и все чаты снова уходят в поиск по одному.
+            # Включённый status=error полезен лишь при cache hit: так username, который сменился, не мешает
+            # повторно достать уже известный чат по его Telegram-id.
             sess = getattr(client, "session", None)
             if sess is not None and callable(getattr(sess, "get_input_entity", None)):
                 cached = []
@@ -579,9 +586,9 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                         # Forbidden/Empty — чат закрыт или удалён: пусть разберёт обычный путь с понятной причиной
                         if type(item).__name__ in ("Channel", "Chat", "User"):
                             prefetched[t] = item
-    # Порядок: сначала достали пачкой, новые и отложенные (им не хватило времени в прошлый раз), потом остальные,
-    # а чаты, которые не разрешились (ошибка), — в самый конец: иначе одни и те же съедали бы время подготовки,
-    # а хвост списка не доходил. Отложенный чат в следующий раз идёт первым, так что очередь вращается.
+    # Порядок: сначала быстрые cache-hit по id (включая прежние ошибки с сохранённым id), затем новые и
+    # отложенные, потом уже читавшиеся; ошибки без cache-hit — в самый конец, чтобы они не съедали время
+    # подготовки каждый проход. Отложенные в следующий раз идут раньше «ok», поэтому очередь вращается.
     previous: dict[str, str] = {}
     if memory is not None and account:
         try:
@@ -590,7 +597,8 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
         except Exception:  # noqa: BLE001
             previous = {}
     ordered = sorted((t.strip() for t in targets if t.strip()),
-                     key=lambda t: 0 if t in prefetched else (2 if previous.get(t) == "error" else (1 if previous.get(t) == "ok" else 0)))
+                     key=lambda t: 0 if t in prefetched else
+                     (3 if previous.get(t) == "error" else (2 if previous.get(t) == "ok" else 1)))
     for target in ordered:
         if time_budget is not None and target not in prefetched and time.monotonic() - started_at > time_budget:
             report[target] = ("deferred", "разбор чата отложен: время подготовки прохода вышло, дойдёт в следующий проход")
@@ -674,8 +682,11 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                     report[target] = ("not_member", "аккаунт не состоит в чате"
                                       + (" (включи --auto-join или вступи вручную)" if hash_ else ""))
                 else:
-                    report[target] = ("error", f"не разрешился: {type(exc).__name__}")
-                    _note_failure(account, target, "resolve", type(exc).__name__, _error_detail(exc), hash_=hash_)
+                    kind = type(exc).__name__
+                    detail = " ".join(str(exc).split())[:120] if not hash_ else ""
+                    note = f"не разрешился: {kind}" + (f" — {detail}" if detail else "")
+                    report[target] = ("error", note)
+                    _note_failure(account, target, "resolve", kind, _error_detail(exc), hash_=hash_)
                 if hash_ and not_member:
                     print("    Это ссылка-приглашение, а аккаунт в чате не состоит. "
                           "Вступи вручную или запусти с --auto-join.", file=sys.stderr)

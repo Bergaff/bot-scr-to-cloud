@@ -843,7 +843,7 @@ async def main() -> None:
     import json as _json
     acc_store = HitStore(":memory:")
     acc_panel = BotPanel(acc_store, transport=object(), accounts=[
-        AccountView(name="main", session="monitor_session", max_per_day=180, chats=2),
+        AccountView(name="main", session="monitor_session", max_per_day=180, chats=3),
         AccountView(name="second", session="second_session", max_per_day=120, chats=2)])
     put = lambda key, value: acc_store.bot_state_set(key, _json.dumps(value, ensure_ascii=False))   # noqa: E731
     put("account:main:me", {"id": 8125160821, "name": "Иван", "username": "ivan", "ts": NOW.isoformat()})
@@ -851,7 +851,10 @@ async def main() -> None:
     put("account:main:chats", {"ts": NOW.isoformat(), "items": [
         {"target": "@a", "title": "Граница Польша", "id": -1001111111111, "status": "ok", "note": ""},
         {"target": "https://t.me/+Zz", "title": "Закрытый чат", "id": None, "status": "pending",
-         "note": "заявка на вступление отправлена, ждёт одобрения админа"}]})
+         "note": "заявка на вступление отправлена, ждёт одобрения админа"},
+        {"target": "@c", "title": "Публичный чат", "id": -1003333333333, "status": "deferred",
+         "note": "вступление отложено (не больше 3 за проход), дойдёт позже"}]})
+    put("account:main:reads", {"ts": NOW.isoformat(), "chats": 3, "resolved": 2})
     put("account:second:login", {"ok": False, "ts": NOW.isoformat(), "since": NOW.isoformat(),
                                  "kind": "AuthKeyDuplicatedError", "text": "Файл сессии повреждён"})
     put("account:second:chats", {"ts": NOW.isoformat(), "items": [
@@ -873,7 +876,7 @@ async def main() -> None:
     checks.append(("/chats: аккаунт → чаты с Telegram-id и статусом",
                    "-1001111111111" in chats_text and "Граница Польша" in chats_text
                    and "ждёт одобрения админа" in chats_text and "id 8125160821" in chats_text
-                   and "читается 1 из 2" in chats_text, ""))
+                   and "вступление отложено" in chats_text and "читается 2 из 3" in chats_text, ""))
     checks.append(("/chats: у вышедшего аккаунта чаты помечены «не вошёл»",
                    "аккаунт не вошёл (AuthKeyDuplicatedError)" in chats_text and "-1002222222222" in chats_text, ""))
     only_second = acc_panel.dispatch("/chats second").text

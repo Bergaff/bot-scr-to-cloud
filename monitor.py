@@ -3680,7 +3680,8 @@ def rotate_runners(runners: list, store) -> list:
 
 
 async def answer_pending_commands(store, accounts, stats_file: str = "stats.txt",
-                                  transport=None) -> int:
+                                  transport=None, buckets: dict | None = None,
+                                  sources: list[Source] | None = None) -> int:
     """Раз в проход забираем команды хозяина из Telegram и отвечаем на них.
 
     В схеме B отдельной панели нет — контейнер живёт ровно один проход, — поэтому
@@ -3691,9 +3692,13 @@ async def answer_pending_commands(store, accounts, stats_file: str = "stats.txt"
     Обработчики команд уже написаны в bot_panel (16 штук: /status, /last, /sources,
     /limits, /errors, /cost…), поэтому здесь только доставка апдейтов до них.
     """
-    from bot_panel import BotPanel
+    from bot_panel import AccountView, BotPanel
 
-    panel = BotPanel(store, accounts=accounts, mode="B", panel_only=True,
+    panel_accounts = accounts
+    if buckets is not None:
+        panel_accounts = [AccountView.from_config(acc, len(buckets.get(acc.name, []))) for acc in accounts]
+    panel_titles = titles_by_key(sources or []) if sources is not None else None
+    panel = BotPanel(store, accounts=panel_accounts, titles=panel_titles, mode="B", panel_only=True,
                      stats_file=stats_file, transport=transport)
     ok, why = panel.ready()
     if not ok:
@@ -3738,7 +3743,9 @@ def env_flag(name: str, default: bool = True) -> bool:
     return default
 
 
-async def handle_tg_commands(args, store, accounts, label: str = "") -> int:
+async def handle_tg_commands(args, store, accounts, label: str = "",
+                             buckets: dict | None = None,
+                             sources: list[Source] | None = None) -> int:
     """Разбор команд из Telegram с понятным логом; ошибка бота проход не роняет."""
     if not getattr(args, "once", False):
         return 0
@@ -3748,7 +3755,8 @@ async def handle_tg_commands(args, store, accounts, label: str = "") -> int:
             print(f"[i] команды из Telegram выключены: {tg_commands_reason(args)}", file=sys.stderr)
         return 0
     try:
-        answered = await answer_pending_commands(store, accounts, stats_file=args.stats_file)
+        answered = await answer_pending_commands(store, accounts, stats_file=args.stats_file,
+                                                 buckets=buckets, sources=sources)
         if answered:
             print(f"[i] ответили на команд из Telegram ({label}): {answered}", file=sys.stderr)
         return answered
@@ -4085,7 +4093,8 @@ async def async_main(args) -> None:
     # в конце прохода, и если проход обрывался или аккаунт не входил, бот молчал на /status
     # и /version часами. Так ответ приходит в течение одного интервала cron в любом случае.
     if args.once:
-        await handle_tg_commands(args, store, accounts, label="в начале прохода")
+        await handle_tg_commands(args, store, accounts, label="в начале прохода",
+                                 buckets=buckets, sources=sources)
 
     # Сессии, подгруженные облачной обёрткой по ссылке (Google Диск): запоминаем для /accounts
     # и сообщаем в бот, когда поставлена новая версия или ссылка перестала работать.
@@ -4412,7 +4421,8 @@ async def async_main(args) -> None:
 
     # команды из Telegram: /status, /cost, /last, /sources… ещё раз в конце прохода (то, что
     # пришло, пока он шёл); основной разбор — в начале, см. ниже
-    await handle_tg_commands(args, store, accounts, label="в конце прохода")
+    await handle_tg_commands(args, store, accounts, label="в конце прохода",
+                             buckets=buckets, sources=sources)
 
     # файл статистики: откуда и сколько сообщений идёт
     if args.stats_file:
