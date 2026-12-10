@@ -20,7 +20,7 @@
       "session": "second_session",
       "forward": {
         "to": "@parcel_transfer_bot",
-        "max_per_day": 120
+        "max_per_day": 180
       }
     }
   },
@@ -28,7 +28,12 @@
     "to": "@parcel_transfer_bot",
     "mode": "forward",
     "max_per_day": 180,
-    "fallback": "link"
+    "fallback": "link",
+    "queue_ttl_hours": 24,
+    "reset_hours": [
+      16
+    ],
+    "utc_offset": 3
   },
   "sources": [
     {
@@ -82,7 +87,7 @@
     {
       "target": "@granica_BY_LT_PL",
       "title": "Граница BY-LT-PL",
-      "account": "main",
+      "account": "second",
       "profile": "chat",
       "min_score": 5,
       "catchup": 50
@@ -179,6 +184,204 @@
       "target": "@wrenjapanchat",
       "title": "Япония (чат)",
       "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "https://t.me/joinchat/4gwb980qKeE0OGJi",
+      "title": "Грузия (приватный чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "https://t.me/joinchat/GpArF0ipVLllNDUy",
+      "title": "Казахстан (приватный чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "https://t.me/joinchat/J8goGqMqtOI4YzBi",
+      "title": "Беларусь (приватный чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "https://t.me/joinchat/LIowGvUxfGUwYTcy",
+      "title": "Япония (приватный чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "https://t.me/joinchat/P_Fc6Qu0BF05MDEy",
+      "title": "Сиде (приватный чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@thailand_sng",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@pkhuket2",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@mybatumi_chat",
+      "title": "Батуми (чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@Batumi14",
+      "title": "Батуми 14",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@tbilisi14",
+      "title": "Тбилиси 14",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@Vietnam_Bazaar",
+      "title": "Вьетнам (барахолка)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@granica_belarus_chat",
+      "title": "Граница Беларусь (чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@pochta_brazil",
+      "title": "Почта Бразилия",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@posylkathai",
+      "title": "Посылки Таиланд",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@SkyPtoP_package",
+      "title": "SkyPtoP (посылки)",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@airfellow",
+      "title": "Airfellow (попутчики)",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@dubaisend",
+      "title": "Дубай (передачи)",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@china_poputchik",
+      "title": "Китай (попутчики)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@dubai70077",
+      "title": "Дубай (чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@czech_info_chat2",
+      "title": "Чехия (инфо-чат)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@refugees_in_Germany",
+      "title": "Германия (беженцы)",
+      "account": "second",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@rus_ge",
+      "title": "Грузия (rus_ge)",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@rfaze",
+      "title": "rfaze",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@granicaLtBY",
+      "title": "Граница LT-BY",
+      "account": "main",
+      "profile": "chat",
+      "min_score": 5,
+      "catchup": 50
+    },
+    {
+      "target": "@ub_taxi",
+      "title": "ub_taxi (такси)",
+      "account": "main",
       "profile": "chat",
       "min_score": 5,
       "catchup": 50

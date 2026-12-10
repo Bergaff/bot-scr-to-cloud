@@ -22,6 +22,9 @@ import { Container, getContainer } from '@cloudflare/containers';
 /** Один и тот же экземпляр контейнера на весь радар: состояние (сессия, база) одно. */
 const CONTAINER_ID = 'radar-main';
 const CONTAINER_PORT = 8080;
+/** Запасной cron (должен совпадать с wrangler.jsonc) и «возраст» последнего прохода, после которого он запускает свой. */
+const BACKUP_CRON = '5-55/10 * * * *';
+const BACKUP_GAP_MIN = 8;
 /** Сколько ждём готовности порта: холодный старт образа + импорт Telethon. */
 const PORT_READY_TIMEOUT_MS = 60_000;
 
@@ -54,7 +57,17 @@ export class RadarContainer extends Container {
 
 /** Что передаём в контейнер: ключи Telegram, доступ к R2 и аргументы прохода. */
 function containerEnv(env) {
+	// Ссылки на файлы сессий (Google Диск): SESSION_URL_<ИМЯ_СЕССИИ> и общий SESSION_URLS.
+	// В ссылке есть id файла, поэтому это секреты Worker'а; в логи не попадают.
+	const sessionUrls = {};
+	for (const key of Object.keys(env)) {
+		if (key === 'SESSION_URLS' || key === 'SESSION_DRIVE_URL' || key === 'GOOGLE_API_KEY'
+			|| key.startsWith('SESSION_URL_') || key.startsWith('SESSION_FILE_')) {
+			sessionUrls[key] = String(env[key] ?? '');
+		}
+	}
 	return {
+		...sessionUrls,
 		TG_API_ID: String(env.TG_API_ID ?? ''),
 		TG_API_HASH: String(env.TG_API_HASH ?? ''),
 		TG_BOT_TOKEN: String(env.TG_BOT_TOKEN ?? ''),
@@ -65,6 +78,10 @@ function containerEnv(env) {
 		R2_ACCESS_KEY_ID: String(env.R2_ACCESS_KEY_ID ?? ''),
 		R2_SECRET_ACCESS_KEY: String(env.R2_SECRET_ACCESS_KEY ?? ''),
 		RADAR_TOKEN: String(env.RADAR_TOKEN ?? ''),
+		// Выключатели: раньше в контейнер не передавались вовсе, и RADAR_ON=0 внутри не действовал.
+		RADAR_ON: String(env.RADAR_ON ?? '1'),
+		TG_COMMANDS: String(env.TG_COMMANDS ?? '1'),
+		RADAR_SESSIONS: String(env.RADAR_SESSIONS ?? ''),
 		RADAR_ARGS: String(env.RADAR_ARGS ?? '--once --catchup 0 --notify bot --mode B'),
 		RADAR_TIMEOUT: String(env.RADAR_TIMEOUT ?? '540'),
 	};
@@ -85,11 +102,43 @@ async function ready(env) {
 	return container;
 }
 
+/** Остановить контейнер сразу после прохода: он платный, пока включён (память и диск считаются за всё время,
+ *  а не за работу), и между проходами ему делать нечего — состояние лежит в R2. false — вернуть прежнее
+ *  поведение (контейнер спит только по sleepAfter, при cron раз в 10 минут это почти круглосуточно). */
+const STOP_AFTER_PASS = true;
+
+/** Нельзя останавливать, если в контейнере идёт другой проход (запасной cron пришёл посреди основного):
+ *  ответ 409 / busy. Законченный и пропущенный («свежий проход уже был») проходы — останавливаем. */
+function passIsBusy(status, body) {
+	if (status === 409) return true;
+	try {
+		return JSON.parse(body)?.busy === true;
+	} catch {
+		return false;
+	}
+}
+
+async function sleepAfterPass(container, status, body) {
+	if (!STOP_AFTER_PASS) return;
+	if (passIsBusy(status, body)) {
+		console.log('[radar] в контейнере идёт другой проход — не останавливаем');
+		return;
+	}
+	try {
+		await container.stop();
+		console.log('[radar] контейнер остановлен после прохода (платим только за работу)');
+	} catch (error) {
+		console.error('[radar] остановить контейнер после прохода не вышло:', error?.message ?? error);
+	}
+}
+
 /** Один проход радара: ответ контейнера отдаём как есть (JSON с итогом). */
-async function runPass(env) {
+async function runPass(env, minGapMin = 0) {
 	const started = Date.now();
 	const container = await ready(env);
-	const response = await container.containerFetch('http://localhost/run', {
+	// min_gap: запасной cron просит контейнер пропустить проход, если свежий проход уже был.
+	const query = minGapMin > 0 ? `?min_gap=${minGapMin}` : '';
+	const response = await container.containerFetch(`http://localhost/run${query}`, {
 		method: 'POST',
 		headers: authHeaders(env),
 	});
@@ -97,6 +146,7 @@ async function runPass(env) {
 	const seconds = ((Date.now() - started) / 1000).toFixed(1);
 	console.log(`[radar] проход за ${seconds} с, HTTP ${response.status}`);
 	console.log(text.slice(0, 3000));
+	await sleepAfterPass(container, response.status, text);
 	return new Response(text, {
 		status: response.status,
 		headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -146,11 +196,32 @@ const HELP = `Telegram-радар (схема B: проход по распис�
 const PROTECTED = ['/check', '/run', '/status', '/usage', '/metrics.csv', '/log', '/restart',
 	'/sources-check'];
 
+/**
+ * Выключатель радара RADAR_ON читаем здесь, в Worker'е, при КАЖДОМ запуске: Worker получает
+ * свежие переменные сразу после правки в дашборде. Контейнер же читает переменные только при
+ * старте, а при cron раз в 10 минут и sleepAfter 15 минут он не засыпает вовсе — поэтому
+ * RADAR_ON=0, проверяемый одним контейнером, молча не действовал до ручного /restart.
+ */
+function radarOn(env) {
+	const raw = String(env.RADAR_ON ?? '').trim().toLowerCase();
+	return !['0', 'off', 'false', 'no', 'нет', 'выкл'].includes(raw);
+}
+
+const OFF_NOTE = 'радар выключен переменной RADAR_ON=0 (Worker не будит контейнер). '
+	+ 'Включить: RADAR_ON=1 в Variables — рестарт не нужен.';
+
 export default {
 	/** Cron: wall-clock до 15 минут, поэтому дожидаемся прохода целиком и пишем итог в лог. */
 	async scheduled(event, env) {
+		if (!radarOn(env)) {
+			console.log(`[radar] ${OFF_NOTE}`);
+			return;
+		}
+		// Основной cron — каждые 10 минут. Запасной (сдвиг на 5 минут) нужен на случай, когда Cloudflare
+		// не доставил основной тик: он запускает проход, только если последний был больше BACKUP_GAP_MIN назад.
+		const backup = event?.cron === BACKUP_CRON;
 		try {
-			await runPass(env);
+			await runPass(env, backup ? BACKUP_GAP_MIN : 0);
 		} catch (error) {
 			// Aлерт уйдёт и в Telegram (бот-панель следит за пульсом), но лог cron тоже важен.
 			console.error('[radar] проход по расписанию не удался:', error?.message ?? error);
@@ -176,6 +247,7 @@ export default {
 		try {
 			if (path === '/run') {
 				if (request.method !== 'POST') return text('/run принимает только POST\n', 405);
+				if (!radarOn(env)) return text(`${OFF_NOTE}\n`, 200);
 				return await runPass(env);
 			}
 			if (path === '/restart') {

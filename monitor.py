@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import hashlib
 import json
 import os
 import random
@@ -32,12 +33,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, FloodWaitTooLong, Paced, add_flood_hook,
-                           build_notifier, call,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
+                           build_notifier, call, diff_authorizations, fetch_authorizations,
+                           fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
+                           join_snapshot, reading_stalled, sessions_summary,
+                           session_file_info, take_gave_up, take_join_failures, _manual_link,
                            collect_topics, display_name, format_hit, hidden_author_reason,
                            invite_hash, load_dotenv, make_client, message_link, peer_id,
                            resolve_targets, topic_of, topic_title_of)
-from matcher import analyze
+from forwarder import FETCH_FAILED
+from matcher import GEO, analyze, direction_allowed
+
+_MISSING = object()          # «в кэше пачки ничего нет» (None в кэше значит «сообщение удалено»)
 
 HEADERS_TXT = {
     "parcel": "ПОСЫЛКА/ПЕРЕДАЧА", "ride": "ПОПУТЧИК/ПАССАЖИР",
@@ -72,6 +79,14 @@ CREATE TABLE IF NOT EXISTS text_seen_global (
     first_seen TEXT NOT NULL,
     chat_key   TEXT
 );
+CREATE TABLE IF NOT EXISTS sender_seen (
+    sender_id TEXT NOT NULL,
+    seen_at   TEXT NOT NULL,
+    direction TEXT,
+    tokens    TEXT,
+    geo       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sender_seen ON sender_seen(sender_id);
 CREATE TABLE IF NOT EXISTS forwarded (
     chat_key TEXT NOT NULL,
     msg_id   INTEGER NOT NULL,
@@ -98,6 +113,9 @@ CREATE TABLE IF NOT EXISTS stats (
     cross_chat  INTEGER DEFAULT 0,
     deferred    INTEGER DEFAULT 0,
     hidden      INTEGER DEFAULT 0,
+    filtered_category  INTEGER DEFAULT 0,   -- из «filtered»: не прошло --category
+    filtered_intent    INTEGER DEFAULT 0,   --               не прошло --only-intent
+    filtered_direction INTEGER DEFAULT 0,   --               не прошло --only-direction
     account     TEXT,
     PRIMARY KEY (day, chat_key)
 );
@@ -158,6 +176,9 @@ class HitStore:
             self.conn.execute("ALTER TABLE stats ADD COLUMN deferred INTEGER DEFAULT 0")
         if "hidden" not in columns:
             self.conn.execute("ALTER TABLE stats ADD COLUMN hidden INTEGER DEFAULT 0")
+        for name in ("filtered_category", "filtered_intent", "filtered_direction"):
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE stats ADD COLUMN {name} INTEGER DEFAULT 0")
         fwd_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(forwarded)")}
         if "account" not in fwd_columns:
             # старая история относится к первому аккаунту: назови его main, чтобы лимит
@@ -232,6 +253,49 @@ class HitStore:
             self.conn.execute("INSERT INTO text_seen VALUES (?, ?, ?)", (chat_key, digest, stamp))
         self.conn.commit()
         return False, None
+
+    def sender_near_duplicate(self, sender_id, text: str, direction: str, window_hours: float,
+                              threshold: float = 0.7) -> bool:
+        """Тот же человек уже писал почти такой же текст по тому же направлению за окно.
+
+        Водители перепостят объявление каждые несколько часов, чуть меняя слова/время
+        («Еду завтра в 7.00…» -> «Еду в воскресенье в 7.00…»): точный хеш такое не ловит.
+        Сравниваем наборы слов (Жаккар >= threshold). Окно считается от ПЕРВОГО пропущенного
+        объявления, дубли его не продлевают: через окно новый пост снова проходит."""
+        sid = str(sender_id or "").strip()
+        if window_hours <= 0 or not sid.isdigit():          # нет автора/канал — не сравниваем
+            return False
+        words = frozenset(re.findall(r"\w+", (text or "").lower().replace("ё", "е")))
+        if len(words) < 3:
+            return False
+        places = tuple(p for names in GEO.values() for p in names)
+        geo = " ".join(sorted(w for w in words if len(w) >= 4 and w.startswith(places)))
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=window_hours)).isoformat(timespec="seconds")
+        self.conn.execute("DELETE FROM sender_seen WHERE seen_at < ?", (cutoff,))
+        rows = self.conn.execute(
+            "SELECT direction, tokens, geo, seen_at FROM sender_seen WHERE sender_id=?", (sid,)).fetchall()
+        seen_of = {(d, t): at for d, t, _g, at in rows}
+        for old_direction, tokens, old_geo, _seen_at in rows:
+            if (old_direction or "?") != (direction or "?") or (old_geo or "") != geo:
+                continue                       # другой маршрут (Брест-Варшава и Брест-Познань — разные)
+            old = frozenset((tokens or "").split())
+            if not old:
+                continue
+            common = len(old & words)
+            smaller = min(len(old), len(words))
+            if (common / len(old | words) >= threshold
+                    or (smaller >= 6 and common / smaller >= 0.85)):      # короткая версия длинного поста
+                # вариант запоминаем с ВРЕМЕНЕМ ОРИГИНАЛА: цепочка правок ловится, окно не продлевается
+                self.conn.execute("INSERT INTO sender_seen VALUES (?, ?, ?, ?, ?)",
+                                  (sid, seen_of[(old_direction, tokens)], direction or "?",
+                                   " ".join(sorted(words)), geo))
+                self.conn.commit()
+                return True
+        self.conn.execute("INSERT INTO sender_seen VALUES (?, ?, ?, ?, ?)",
+                          (sid, now.isoformat(timespec="seconds"), direction or "?", " ".join(sorted(words)), geo))
+        self.conn.commit()
+        return False
 
     def save_hit(self, hit: dict) -> bool:
         """True — если такого совпадения ещё не было."""
@@ -334,6 +398,71 @@ class HitStore:
             )
         self.conn.commit()
 
+    # ---------------- окна лимита: «пробой» дневного лимита и авто-окна
+    # Дневной лимит считается с начала суток. «Окно» — это сутки, внутри которых лимит
+    # можно обнулить ещё раз: вручную (/boost в боте) или автоматически (forward.reset_hours).
+    # Время последнего обнуления лежит в bot_state; отправки считаются с него, а не с полуночи.
+
+    @staticmethod
+    def _reset_key(account: str | None) -> str:
+        return f"limit:reset:{account or '-'}"
+
+    def limit_reset_at(self, account: str | None = None) -> str:
+        """Когда лимит обнуляли последний раз (ISO UTC) за текущие сутки; пусто — не обнуляли."""
+        value = self.bot_state_get(self._reset_key(account)) or ""
+        return value if value >= self.day_start_utc() else ""
+
+    def limit_window_start(self, account: str | None = None) -> str:
+        """С какого момента считаются отправки для лимита: полночь или последнее обнуление."""
+        return max(self.day_start_utc(), self.limit_reset_at(account))
+
+    def forwarded_window(self, account: str | None = None) -> int:
+        """Сколько отправлено в ТЕКУЩЕМ окне лимита (после последнего обнуления)."""
+        since = self.day_start_utc()
+        reset = self.limit_reset_at(account)       # строго «после» обнуления: отправки той же секунды — старые
+        query = ("SELECT COUNT(*) FROM forwarded WHERE ok=1 AND COALESCE(mode,'') != 'test' AND at >= ? AND at > ?"
+                 + (" AND account=?" if account else ""))
+        params = (since, reset, account) if account else (since, reset)
+        row = self.conn.execute(query, params).fetchone()
+        return int(row[0] if row else 0)
+
+    def reset_limit(self, account: str | None, auto: bool = False) -> int:
+        """Обнулить лимит аккаунта: следующие отправки снова считаются с нуля. Возвращает число обнулений за сутки."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.bot_state_set(self._reset_key(account), now)
+        counter_key = f"limit:resets:{account or '-'}"
+        day = datetime.now().astimezone().strftime("%Y-%m-%d")
+        raw = self.bot_state_get(counter_key) or ""
+        done = int(raw.split(":")[1]) if raw.startswith(day + ":") else 0
+        self.bot_state_set(counter_key, f"{day}:{done + 1}:{'auto' if auto else 'manual'}")
+        return done + 1
+
+    def limit_resets_today(self, account: str | None = None) -> int:
+        raw = self.bot_state_get(f"limit:resets:{account or '-'}") or ""
+        day = datetime.now().astimezone().strftime("%Y-%m-%d")
+        return int(raw.split(":")[1]) if raw.startswith(day + ":") else 0
+
+    def expire_queue(self, hours: float, account: str | None = None) -> int:
+        """Убрать из очереди позиции, которые висят дольше hours часов (устарели). 0/None — не трогать.
+
+        Позиция не теряется молча: mode='expired', ok=0 — видно в статистике, а повторно в очередь
+        это сообщение не попадёт (запись о нём уже есть)."""
+        if not hours or hours <= 0:
+            return 0
+        border = (datetime.now(timezone.utc) - timedelta(hours=float(hours))).isoformat(timespec="seconds")
+        query = ("UPDATE forwarded SET mode='expired', error='queue_ttl' "
+                 "WHERE mode='queued' AND at < ?" + (" AND account=?" if account else ""))
+        cursor = self.conn.execute(query, (border, account) if account else (border,))
+        self.conn.commit()
+        count = int(cursor.rowcount or 0)
+        if count:
+            total = int(self.bot_state_get("queue:expired_total") or 0) + count
+            self.bot_state_set("queue:expired_total", str(total))
+            self.bot_state_set("queue:last_expired", json.dumps(
+                {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "count": count,
+                 "hours": float(hours)}))
+        return count
+
     def forwarded_today(self, account: str | None = None) -> int:
         """Сколько отправлено сегодня. account — считать только по этому аккаунту (у каждого свой лимит)."""
         since = self.day_start_utc()
@@ -341,6 +470,23 @@ class HitStore:
                  + (" AND account=?" if account else ""))
         row = self.conn.execute(query, (since, account) if account else (since,)).fetchone()
         return int(row[0] if row else 0)
+
+    def account_daily(self, days: int = 7) -> list[dict]:
+        """По суткам и аккаунтам: сколько отправлено, сколько позиций сгорело из очереди и сколько в ней висит.
+
+        Сутки — те же, что у счётчика лимита (местные сутки процесса; в облаке TZ=MSK-3, то есть с полуночи по Москве).
+        Возвращает строки {day, account, sent, expired, queued}, свежие сутки первыми."""
+        offset = int(datetime.now().astimezone().utcoffset().total_seconds())
+        rows = self.conn.execute(
+            "SELECT date(at, ? || ' seconds') AS day, COALESCE(account, '—') AS acc, "
+            "SUM(CASE WHEN ok=1 AND COALESCE(mode,'') NOT IN ('test','queued','dry-run') THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN mode='expired' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN mode='queued' THEN 1 ELSE 0 END) "
+            "FROM forwarded WHERE at IS NOT NULL GROUP BY day, acc ORDER BY day DESC, acc",
+            (f"{offset:+d}",)).fetchall()
+        wanted = sorted({row[0] for row in rows if row[0]}, reverse=True)[:max(1, int(days))]
+        return [{"day": day, "account": acc, "sent": int(sent or 0), "expired": int(expired or 0),
+                 "queued": int(queued or 0)} for day, acc, sent, expired, queued in rows if day in wanted]
 
     # ---------------- статистика по источникам
 
@@ -370,9 +516,60 @@ class HitStore:
             return "+" + chat_key.split(":", 1)[1]
         return chat_key if chat_key.startswith(("@", "-")) else f"@{chat_key}"
 
+    @staticmethod
+    def _fmt_day(day: str) -> str:
+        """2026-09-28 -> 28.09.2026 (как в остальных отчётах: день.месяц.год)."""
+        try:
+            return datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
+        except (TypeError, ValueError):
+            return str(day)
+
+    def forward_fate(self) -> dict[str, int]:
+        """Что стало с каждой найденной записью: переслана, ждёт, недоступна, ошибка...
+
+        Считается по таблицам hits и forwarded (а не по счётчикам stats), поэтому сходится
+        с действительностью и для старых баз: каждая находка попадает ровно в одну строку.
+        """
+        fate = {"total": 0, "forwarded": 0, "copied_restricted": 0, "copied": 0, "trial": 0,
+                "queued": 0, "expired": 0, "dead_gone": 0, "dead_missing": 0, "skipped": 0, "failed": 0,
+                "other": 0, "no_record": 0}
+        rows = self.conn.execute(
+            """SELECT f.ok, f.mode, f.error, COUNT(*)
+               FROM hits h LEFT JOIN forwarded f ON f.chat_key = h.chat_key AND f.msg_id = h.msg_id
+               GROUP BY f.ok, f.mode, f.error"""
+        ).fetchall()
+        for ok, mode, error, count in rows:
+            count = int(count or 0)
+            mode, error = mode or "", error or ""
+            fate["total"] += count
+            if ok is None:
+                bucket = "no_record"
+            elif ok == 1 and mode in ("dry-run", "test"):
+                bucket = "trial"
+            elif ok == 1 and mode.startswith("copy"):
+                bucket = "copied_restricted" if error == "forwards_restricted" else "copied"
+            elif ok == 1:
+                bucket = "forwarded"
+            elif mode == "queued":
+                bucket = "queued"
+            elif mode == "expired":
+                bucket = "expired"
+            elif mode == "dead":
+                bucket = "dead_missing" if error == "hit_missing" else "dead_gone"
+            elif mode == "skipped":
+                bucket = "skipped"
+            elif mode.startswith("failed"):
+                bucket = "failed"
+            else:
+                bucket = "other"
+            fate[bucket] += count
+        return fate
+
     def stats_report(self, days: int = 7, titles_from_config: dict | None = None) -> str:
         """Текстовый отчёт: откуда сколько сообщений идёт, по дням и по чатам.
 
+        days — МАКСИМАЛЬНОЕ число дней в разделе «по дням»: если статистика ведётся меньше,
+        показывается сколько есть (в заголовке написано, с какого числа данные).
         titles_from_config — chat_key -> название из sources.yaml: подставляет имена чатам,
         по которым ещё не было находок (иначе такие строки были бы без названия).
         """
@@ -381,69 +578,136 @@ class HitStore:
         for key, title in (titles_from_config or {}).items():
             if title and not titles.get(key):
                 titles[key] = title
+        first_day, last_day, days_total = self.conn.execute(
+            "SELECT MIN(day), MAX(day), COUNT(DISTINCT day) FROM stats").fetchone()
+        if first_day:
+            period = f"с {self._fmt_day(first_day)}, {days_total} дн."
+            span = (f"Статистика ведётся {days_total} дн.: {self._fmt_day(first_day)} — "
+                    f"{self._fmt_day(last_day)}. «За всё время» ниже = за этот период.")
+        else:
+            period, span = "данных ещё нет", "Статистика ещё не накоплена: радар не делал ни одного прохода."
         lines = [
             "Статистика радара: откуда и сколько сообщений",
             f"Сформирована: {datetime.now().astimezone().strftime('%d.%m.%Y %H:%M')} (местное время)",
+            span,
             "=" * 78,
         ]
 
         totals = self.conn.execute(
-            """SELECT chat_key, SUM(scanned), SUM(matched), SUM(saved), SUM(forwarded),
-                      SUM(forward_skipped), SUM(forward_failed), SUM(filtered), SUM(too_old),
-                      SUM(deferred), SUM(hidden)
+            """SELECT chat_key, SUM(scanned), SUM(matched), SUM(text_duplicates), SUM(forwarded),
+                      SUM(forward_failed), SUM(filtered), SUM(too_old), SUM(deferred), SUM(hidden),
+                      SUM(filtered_category), SUM(filtered_intent), SUM(filtered_direction),
+                      SUM(cross_chat), SUM(forward_skipped)
                FROM stats GROUP BY chat_key ORDER BY SUM(scanned) DESC"""
         ).fetchall()
-        lines += ["", "ИТОГО ПО ИСТОЧНИКАМ (за всё время)", "-" * 78,
+        lines += ["", f"ИТОГО ПО ИСТОЧНИКАМ ({period})", "-" * 78,
                   f"{'источник':20} {'название':31} {'аккаунт':8} {'прочит':>7} {'найдено':>8} "
-                  f"{'новых':>6} {'переслано':>10} {'фильтр':>7} {'старше':>7}"]
+                  f"{'дубли':>6} {'переслано':>10} {'фильтр':>7} {'старше':>7}"]
         accounts_by_chat = {row[0]: (row[1] or "") for row in self.conn.execute(
             "SELECT chat_key, MAX(account) FROM stats GROUP BY chat_key").fetchall()}
-        for (chat, scanned, matched, saved, forwarded, skipped, failed, filtered, too_old,
-             _deferred, _hidden) in totals:
+        for (chat, scanned, matched, dupes, forwarded, _failed, filtered, too_old,
+             _deferred, _hidden, *_rest) in totals:
             label = (titles.get(chat) or "")[:31]
             who = (accounts_by_chat.get(chat) or "")[:8]
             lines.append(f"{self._chat_ref(chat):20} {label:31} {who:8} {scanned or 0:>7} "
-                         f"{matched or 0:>8} {saved or 0:>6} {forwarded or 0:>10} "
+                         f"{matched or 0:>8} {dupes or 0:>6} {forwarded or 0:>10} "
                          f"{filtered or 0:>7} {too_old or 0:>7}")
-        hidden_total = sum(row[10] or 0 for row in totals)
-        deferred_total = sum(row[9] or 0 for row in totals)
-        lines.append(f"пропущено пересылок (лимит/нельзя переслать): {sum(row[5] or 0 for row in totals)}, "
-                     f"ошибок отправки: {sum(row[6] or 0 for row in totals)}")
+        hidden_total = sum(row[9] or 0 for row in totals)
+        deferred_total = sum(row[8] or 0 for row in totals)
+        failed_total = sum(row[5] or 0 for row in totals)
+        cross_total = sum(row[13] or 0 for row in totals)
+        dupes_total = sum(row[3] or 0 for row in totals)
+        if dupes_total:
+            lines.append(f"дубли: {dupes_total} (из них тот же текст уже пришёл из другого чата: {cross_total})")
         lines.append(f"отложено на добор (следующий прогон): {deferred_total}, "
-                     f"сейчас в очереди: {self.deferred_count()}")
+                     f"сейчас в очереди: {self.deferred_count()}  <- упёрлись в дневной лимит")
+        lines.append(f"ошибок отправки: {failed_total}")
         if hidden_total:
             lines.append(f"пропущено из-за скрытых авторов («hidden by user»): {hidden_total}")
 
+        # какой именно фильтр режет: по первому сработавшему (категория -> намерение -> направление)
+        filtered_rows = [row for row in totals if (row[6] or 0) > 0]
+        if filtered_rows:
+            lines += ["", "ЧТО РЕЖЕТ ФИЛЬТР (считается первый сработавший)", "-" * 78,
+                      f"{'источник':20} {'название':31} {'отсеяно':>8} {'категория':>10} "
+                      f"{'намерение':>10} {'направление':>12} {'без разбивки':>13}"]
+            sums = [0, 0, 0, 0, 0]
+            for row in filtered_rows:
+                chat, total = row[0], row[6] or 0
+                cat, intent, direction = row[10] or 0, row[11] or 0, row[12] or 0
+                rest = max(0, total - cat - intent - direction)
+                for i, value in enumerate((total, cat, intent, direction, rest)):
+                    sums[i] += value
+                lines.append(f"{self._chat_ref(chat):20} {(titles.get(chat) or '')[:31]:31} {total:>8} "
+                             f"{cat:>10} {intent:>10} {direction:>12} {rest:>13}")
+            lines.append(f"{'всего':52} {sums[0]:>8} {sums[1]:>10} {sums[2]:>10} {sums[3]:>12} {sums[4]:>13}")
+            if sums[4]:
+                lines.append("«без разбивки» — отсеяно до того, как радар стал записывать причину.")
+
+        # куда делись найденные: каждая находка попадает ровно в одну строку, итог сходится
+        fate = self.forward_fate()
+        if fate["total"] and (fate["total"] != fate["no_record"]):
+            lines += ["", "ЧТО СТАЛО С НАЙДЕННЫМИ (по базе на сейчас)", "-" * 78,
+                      f"{'найдено и сохранено':62} {fate['total']:>6}",
+                      f"{'  переслано как есть':62} {fate['forwarded']:>6}",
+                      f"{'  отправлено текстом со ссылкой (в чате запрещена пересылка)':62} "
+                      f"{fate['copied_restricted']:>6}"]
+            optional = [
+                ("copied", "  отправлено копией текста (mode: copy)"),
+                ("trial", "  пробные отправки (dry-run / test)"),
+                ("queued", "  ждёт в очереди (упёрлись в дневной лимит)"),
+                ("expired", "  убрано из очереди: висело дольше суток, устарело"),
+                ("dead_gone", "  не нашлось в чате при доборе — сообщение удалено"),
+                ("dead_missing", "  не нашлось в базе при доборе"),
+                ("skipped", "  пропущено: защищённый чат — предложение без контакта или fallback: skip"),
+                ("failed", "  ошибка отправки"),
+                ("other", "  прочее"),
+                ("no_record", "  без записи о пересылке (пересылка не запускалась)"),
+            ]
+            for key, label in optional:
+                if fate[key]:
+                    lines.append(f"{label:62} {fate[key]:>6}")
+            accounted = sum(fate[k] for k in fate if k != "total")
+            if accounted != fate["total"]:       # не должно случаться: значит, в базе рассинхрон
+                lines.append(f"{'  !! не сходится':62} {fate['total'] - accounted:>6}")
+
         # сводка по аккаунтам: видно, кто сколько прочитал, нашёл и отправил
         per_account = self.conn.execute(
-            """SELECT COALESCE(account, '—') AS acc, SUM(scanned), SUM(matched), SUM(saved),
+            """SELECT COALESCE(account, '—') AS acc, SUM(scanned), SUM(matched), SUM(text_duplicates),
                       SUM(forwarded), SUM(hidden)
                FROM stats GROUP BY acc ORDER BY SUM(scanned) DESC"""
         ).fetchall()
         if len(per_account) > 1:
             lines += ["", "ПО АККАУНТАМ", "-" * 78,
-                      f"{'аккаунт':14} {'прочит':>7} {'найдено':>8} {'новых':>6} {'переслано':>10} "
+                      f"{'аккаунт':14} {'прочит':>7} {'найдено':>8} {'дубли':>6} {'переслано':>10} "
                       f"{'скрытых':>8} {'сегодня':>8}"]
-            for acc, scanned, matched, saved, forwarded, hidden in per_account:
+            for acc, scanned, matched, dupes, forwarded, hidden in per_account:
                 today = self.forwarded_today(None if acc == "—" else acc)
-                lines.append(f"{acc[:14]:14} {scanned or 0:>7} {matched or 0:>8} {saved or 0:>6} "
+                lines.append(f"{acc[:14]:14} {scanned or 0:>7} {matched or 0:>8} {dupes or 0:>6} "
                              f"{forwarded or 0:>10} {hidden or 0:>8} {today:>8}")
 
-        lines += ["", f"ПО ДНЯМ (последние {days})", "-" * 78,
-                  f"{'дата':12} {'источник':20} {'название':32} {'прочит':>7} {'найдено':>8} {'переслано':>10}"]
-        rows = self.conn.execute(
-            "SELECT day, chat_key, scanned, matched, saved, forwarded FROM stats "
-            "ORDER BY day DESC LIMIT ?", (days * 20,)
-        ).fetchall()
-        seen_days: list[str] = []
-        for day, chat, scanned, matched, saved, forwarded in rows:
-            if day not in seen_days:
-                seen_days.append(day)
-            if seen_days.index(day) >= days:
-                continue
-            label = (titles.get(chat) or "")[:31]
-            lines.append(f"{day:12} {self._chat_ref(chat):20} {label:32} "
-                         f"{scanned:>7} {matched:>8} {forwarded:>10}")
+        # по дням: days — потолок; показываем дни, которые реально есть в базе
+        day_list = [row[0] for row in self.conn.execute(
+            "SELECT DISTINCT day FROM stats ORDER BY day DESC LIMIT ?", (max(1, int(days)),))]
+        if days_total and len(day_list) < days:
+            days_caption = (f"последние {days} дн. — данных пока за {len(day_list)} "
+                            f"({self._fmt_day(first_day)}–{self._fmt_day(last_day)})")
+        else:
+            days_caption = f"последние {days} дн."
+        lines += ["", f"ПО ДНЯМ ({days_caption})", "-" * 78,
+                  f"{'дата':12} {'источник':20} {'название':32} {'прочит':>7} {'найдено':>8} "
+                  f"{'дубли':>6} {'переслано':>10} {'фильтр':>7}"]
+        if day_list:
+            marks = ",".join("?" for _ in day_list)
+            rows = self.conn.execute(
+                f"SELECT day, chat_key, scanned, matched, text_duplicates, forwarded, filtered "
+                f"FROM stats WHERE day IN ({marks}) ORDER BY day DESC, scanned DESC, chat_key",
+                day_list).fetchall()
+            for day, chat, scanned, matched, dupes, forwarded, filtered in rows:
+                label = (titles.get(chat) or "")[:31]
+                lines.append(f"{day:12} {self._chat_ref(chat):20} {label:32} "
+                             f"{scanned or 0:>7} {matched or 0:>8} {dupes or 0:>6} "
+                             f"{forwarded or 0:>10} {filtered or 0:>7}")
 
         since = self.day_start_utc()
         today = self.conn.execute(
@@ -456,6 +720,14 @@ class HitStore:
         lines += ["", f"СЕГОДНЯ (с местной полуночи): переслано {today}"
                       + (f", ошибок {failed_today}" if failed_today else "")
                       + (f", ждёт отправки {queue_now}" if queue_now else "")]
+        lines += ["", "КАК ЧИТАТЬ", "-" * 78,
+                  "прочит    — сообщений просмотрено (каждое считается один раз)",
+                  "найдено   — прошли правила, не дубль, сохранены как находки",
+                  "дубли     — такое объявление уже было (в этом или другом чате): отброшено",
+                  "переслано — ушло получателю, ВКЛЮЧАЯ добор очереди прошлых суток: за день",
+                  "            может быть больше «найдено» (вчерашнее досылается сегодня)",
+                  "фильтр    — подошли по словам, но срезаны --category/--only-intent/--only-direction",
+                  "старше    — старше окна свежести (--max-age), не уведомляли"]
         return "\n".join(lines) + "\n"
 
     def stats_csv(self, path: str) -> int:
@@ -789,6 +1061,19 @@ class HitStore:
         row = self.conn.execute("SELECT COUNT(*) FROM hits").fetchone()
         return int(row[0] if row else 0)
 
+    def account_reads(self, account: str, days: int = 8) -> tuple[int, float]:
+        """(прочитано сегодня, среднее за прошлые закрытые сутки) по чатам аккаунта — из статистики.
+
+        Сутки — местные (в облаке по Москве), как у остальной статистики. Среднее считается по дням,
+        в которые что-то читалось: пустые дни (аккаунта не было) его не занижают."""
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
+        rows = self.conn.execute(
+            "SELECT day, COALESCE(SUM(scanned), 0) FROM stats WHERE account=? GROUP BY day "
+            "ORDER BY day DESC LIMIT ?", (account, max(2, int(days)))).fetchall()
+        today_read = sum(int(n or 0) for day, n in rows if day == today)
+        past = [int(n or 0) for day, n in rows if day != today and int(n or 0) > 0]
+        return today_read, (sum(past) / len(past) if past else 0.0)
+
     def totals_for_chats(self, chat_keys: list[str]) -> tuple[int, int]:
         """(прочитано, найдено) за всё время по указанным чатам.
 
@@ -891,6 +1176,7 @@ class AccountConfig:
     forward: dict
     proxy: str | None = None
     enabled: bool = True
+    profile_name: object = None      # auto | "Имя Фамилия" | [список имён] | пусто = имя не трогать
 
 
 def resolve_accounts(args, defaults: dict) -> list[AccountConfig]:
@@ -914,6 +1200,7 @@ def resolve_accounts(args, defaults: dict) -> list[AccountConfig]:
                 session=str(item.get("session") or f"{name}_session"),
                 forward=forward,
                 proxy=item.get("proxy"),
+                profile_name=item.get("profile_name"),
             ))
     else:
         # старый конфиг без accounts: один аккаунт, название main — к нему относится история
@@ -1129,8 +1416,11 @@ class Monitor:
                  only_categories: tuple[str, ...] = (), forwarder=None, auto_join: bool = False,
                  heartbeat_minutes: float = 0.0, keep_hidden: bool = False,
                  account: str = "", show_account: bool = False,
-                 deadline: float | None = None, flood_wait_limit: float = 0.0):
+                 deadline: float | None = None, flood_wait_limit: float = 0.0,
+                 drop_seekers: bool = True, sender_dedup: bool = True):
         self.client, self.store, self.sources = client, store, sources
+        self.drop_seekers = drop_seekers            # не пересылать тех, кто ищет место для себя
+        self.sender_dedup = sender_dedup            # почти одинаковые перепосты одного автора — дубль
         self.notify, self.paced, self.explain, self.skip_out = notifier, paced, explain, skip_out
         self.dedup_window = dedup_window
         self.dedup_scope = dedup_scope
@@ -1160,8 +1450,10 @@ class Monitor:
         # очередь пересылок. Поэтому радар сам следит за временем и не начинает новые чаты,
         # когда пора заканчивать. deadline=None — читать всё (живой режим, своя машина).
         self.deadline = deadline
+        self._queued_cache: dict = {}         # пачка сообщений очереди, прочитанная одним запросом
         self.flood_wait_limit = float(flood_wait_limit or 0.0)
         self.catchup_left: list[str] = []          # чаты, до которых не дошли в этот проход
+        self.read_failures: list[tuple[str, str]] = []   # (чат, тип ошибки): чтение не удалось в этот проход
         self.paced.max_wait = self.flood_budget    # подсказка для call(): сколько можно спать
 
     # --- бюджет прохода: чтобы его не обрывал таймаут
@@ -1210,24 +1502,44 @@ class Monitor:
         return mapping
 
     async def fetch_queued(self, chat_key: str, msg_id: int):
-        """Достаёт исходное сообщение для добора из очереди (None — если его больше нет)."""
+        """Достаёт исходное сообщение для добора из очереди.
+
+        Возвращает сообщение; None — сообщения больше нет (удалено) или источник убран из
+        конфига; FETCH_FAILED — прочитать не удалось (сеть, флуд): оставляем в очереди.
+        """
         mapping = self.entity_by_key()
         entity = mapping.get(chat_key)
         if entity is None:
             target = next((s.target for s in self.sources if self.chat_key(s) == chat_key), None)
             if target is None:
-                return None
+                return None                      # источник убрали из конфига
             try:
                 entity = await call(lambda t=target: self.client.get_entity(t), self.paced,
                                     label=f"get_entity({target})")
-            except Exception:  # noqa: BLE001
-                return None
+            except Exception as exc:  # noqa: BLE001
+                print(f"[!] добор {chat_key}/{msg_id}: чат недоступен ({type(exc).__name__}), "
+                      f"повторим в следующий прогон", file=sys.stderr)
+                return FETCH_FAILED
+        cached = self._queued_cache.pop((chat_key, msg_id), _MISSING)
+        if cached is not _MISSING:
+            return cached
+        # Одним запросом берём сразу пачку из очереди по этому чату (до 50 id): раньше каждое
+        # сообщение стоило отдельного запроса с паузой ~2,5 с — на очереди в сотни это часы.
+        ids = [m for k, m in self.store.deferred_queue(self.forwarder.account or None)
+               if k == chat_key][:50] if self.forwarder is not None else []
+        if msg_id not in ids:
+            ids = [msg_id]
         try:
-            found = await call(lambda: self.client.get_messages(entity, ids=msg_id), self.paced,
+            found = await call(lambda: self.client.get_messages(entity, ids=ids), self.paced,
                                label="get_messages(queued)")
         except Exception as exc:  # noqa: BLE001
-            print(f"[!] добор {chat_key}/{msg_id}: {type(exc).__name__} {exc}", file=sys.stderr)
-            return None
+            print(f"[!] добор {chat_key}/{msg_id}: {type(exc).__name__} {exc} — "
+                  f"повторим в следующий прогон", file=sys.stderr)
+            return FETCH_FAILED
+        if isinstance(found, (list, tuple)) and len(found) == len(ids):
+            for one_id, one in zip(ids, found):
+                self._queued_cache[(chat_key, one_id)] = one
+            return self._queued_cache.pop((chat_key, msg_id), None)
         if isinstance(found, (list, tuple)):
             found = found[0] if found else None
         return found
@@ -1239,7 +1551,17 @@ class Monitor:
         before = self.store.deferred_count()
         if not before:
             return {}
-        result = await self.forwarder.flush_deferred(self.fetch_queued)
+        # На добор — не больше половины оставшегося бюджета (и не меньше 30 с на хвост): иначе
+        # очередь в сотни находок съедала весь проход, а остальные чаты и запись состояния
+        # не успевали. Остаток очереди никуда не девается — уйдёт в следующий проход.
+        stop_at = None
+        if self.deadline is not None:
+            stop_at = time.monotonic() + self.time_left() * 0.5
+        result = await self.forwarder.flush_deferred(
+            self.fetch_queued,
+            should_stop=(lambda: time.monotonic() >= stop_at or self.time_left() < 30)
+            if stop_at is not None else None)
+        self._queued_cache.clear()
         if result.get("sent"):
             self.counter["forwarded"] = self.counter.get("forwarded", 0) + result["sent"]
         return result
@@ -1295,18 +1617,24 @@ class Monitor:
         match = analyze(text, min_score=source.min_score, explain=True, profile=source.profile)
         if not match.matched:
             return None
-        # фильтры: категория, намерение, направление
+        # фильтры: категория, намерение, направление. В статистике видно, КАКОЙ из них срезал
+        # сообщение (считается первый сработавший: категория -> намерение -> направление)
+        rejected = None
         if self.only_categories and match.category not in self.only_categories:
+            rejected = ("category", f"категория {match.category}, нужна {','.join(self.only_categories)}")
+        elif self.drop_seekers and match.seat_seeker:
+            rejected = ("intent", "ищет место/машину для себя — не водитель и не посылка")
+        elif self.only_intents and match.intent not in self.only_intents:
+            rejected = ("intent", f"намерение {match.intent}, нужно {','.join(self.only_intents)}")
+        elif self.only_directions and not direction_allowed(match.direction, self.only_directions):
+            rejected = ("direction", f"направление {match.direction}, нужно {','.join(self.only_directions)}")
+        if rejected:
+            kind, why = rejected
             self.counter["filtered"] += 1
-            self._bump(key, filtered=1)
-            return None
-        if self.only_intents and match.intent not in self.only_intents:
-            self.counter["filtered"] += 1
-            self._bump(key, filtered=1)
-            return None
-        if self.only_directions and match.direction not in self.only_directions:
-            self.counter["filtered"] += 1
-            self._bump(key, filtered=1)
+            self._bump(key, filtered=1, **{f"filtered_{kind}": 1})
+            if self.explain and self.counter["filtered"] <= 10:
+                snippet = " ".join(text.split())[:90]
+                print(f"[i] отсеяно фильтром: {why} — «{snippet}»", file=sys.stderr)
             return None
 
         # автор скрыт («hidden by user»): написать ему нельзя — такое объявление бесполезно
@@ -1331,6 +1659,11 @@ class Monitor:
             if source_chat and source_chat != key:
                 self.counter["cross_chat_duplicates"] += 1   # тот же текст уже приходил из другого чата
                 self._bump(key, cross_chat=1)
+            return None
+        if self.sender_dedup and self.store.sender_near_duplicate(
+                getattr(message, "sender_id", None), text, match.direction, self.dedup_window):
+            self.counter["text_duplicates"] += 1            # тот же автор повторил объявление чуть иначе
+            self._bump(key, text_duplicates=1)
             return None
         self.counter["matched"] += 1
         self._bump(key, matched=1)
@@ -1359,7 +1692,7 @@ class Monitor:
             "direction": match.direction,
             "countries": match.countries,
             "hits": match.hit_labels,
-            "link": message_link(username, chat_id, message.id),
+            "link": message_link(username, chat_id, message.id, topic_id),
             "found_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "topic_id": topic_id,
             "topic_name": (self.topic_names.get(topic_id) if topic_id else "") or "",
@@ -1387,7 +1720,9 @@ class Monitor:
                 self.counter.get("forwarded" if status in ("forwarded", "copied") else f"forward_{status}", 0) + 1
             if status in ("forwarded", "copied"):
                 self._bump(key, forwarded=1)
-            elif status in ("limit", "skipped"):
+            elif status == "skipped":
+                # пересылка запрещена в чате и fallback=skip. Отложенное из-за дневного
+                # лимита («limit») считается отдельно — колонкой deferred (её пишет Forwarder)
                 self._bump(key, forward_skipped=1)
             elif status.startswith("failed"):
                 self._bump(key, forward_failed=1)
@@ -1419,6 +1754,7 @@ class Monitor:
                         )
                     except Exception as exc:  # noqa: BLE001
                         print(f"[!] catch-up {source.target}, тема {topic_id}: {exc}", file=sys.stderr)
+                        self.read_failures.append((source.target, type(exc).__name__))
                         continue
                     collected.extend(part or [])
                 messages = collected
@@ -1430,6 +1766,7 @@ class Monitor:
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[!] catch-up {source.target}: {exc}", file=sys.stderr)
+                    self.read_failures.append((source.target, type(exc).__name__))
                     continue
             scanned_before = self.counter["scanned"]
             too_old_before = self.counter["too_old"]
@@ -1459,7 +1796,7 @@ class Monitor:
                  ("events", "scanned", "matched", "duplicates", "filtered", "too_old")}
         self.last_pulse = dict(self.counter)
 
-        forwarded_today = self.store.forwarded_today()
+        forwarded_today = self.store.forwarded_window(self.account or None) if self.forwarder else self.store.forwarded_today()
         queue = self.store.deferred_count()
         pending = self.store.pending_count()
         limit = getattr(self.forwarder, "max_per_day", 0) if self.forwarder else 0
@@ -1502,7 +1839,7 @@ class Monitor:
         счётчик отправок читается один раз при старте, и очередь ждала бы перезапуска.
         """
         if self.forwarder is not None:
-            self.forwarder.sent_today = self.store.forwarded_today()   # сразу после полуночи это 0
+            self.forwarder.sent_today = self.store.forwarded_window(self.account or None)   # сразу после полуночи это 0
             self.forwarder.stopped_reason = None
         queue = self.store.deferred_count()
         if self.forwarder is not None:
@@ -1561,8 +1898,12 @@ class Monitor:
     async def run(self) -> None:
         from telethon import events
 
+        chat_report: dict = {}
         resolved = await resolve_targets(self.client, [s.target for s in self.sources], self.paced,
-                                         auto_join=self.auto_join)
+                                         auto_join=self.auto_join, report=chat_report,
+                                         memory=self.store, account=self.account or "")
+        if self.account:
+            record_account_chats(self.store, self.account, self.sources, resolved, chat_report)
         self.entities = resolved
         self.meta = {s.target: s for s in self.sources if s.target in resolved}
 
@@ -1823,6 +2164,44 @@ def titles_by_key(sources: list[Source]) -> dict[str, str]:
     return {Monitor.chat_key(None, source): source.title for source in sources if source.title}
 
 
+def apply_limit_windows(store, accounts, now: datetime | None = None) -> list[str]:
+    """Авто-обнуление лимита в заданные часы (forward.reset_hours, по времени forward.utc_offset).
+
+    Идея: лимит выбран с утра (до 12:00 по Москве), очередь ждёт — после 16:00 лимит обнуляется
+    ещё раз, и радар отправляет следующую порцию. Условия обнуления (все сразу):
+      * час уже наступил (сегодня, по времени utc_offset, по умолчанию +3 — Минск/Москва);
+      * в этом окне лимит действительно выбран (иначе обнулять нечего) и в очереди есть позиции;
+      * после этого часа лимит ещё не обнуляли (ни автоматически, ни вручную).
+    Возвращает имена аккаунтов, которым лимит обнулён."""
+    now = now or datetime.now(timezone.utc)
+    done: list[str] = []
+    for acc in accounts:
+        fwd = acc.forward or {}
+        hours = fwd.get("reset_hours") or []
+        if isinstance(hours, (int, float)):
+            hours = [hours]
+        limit = int(fwd.get("max_per_day", 0) or 0)
+        if not hours or not limit:
+            continue
+        tz = timezone(timedelta(hours=float(fwd.get("utc_offset", 3))))
+        local = now.astimezone(tz)
+        for hour in sorted(int(h) for h in hours):
+            border = local.replace(hour=hour % 24, minute=0, second=0, microsecond=0)
+            if local < border:
+                continue
+            border_utc = border.astimezone(timezone.utc).isoformat(timespec="seconds")
+            if store.limit_reset_at(acc.name) >= border_utc:
+                continue
+            if store.deferred_count(acc.name) <= 0 or store.forwarded_window(acc.name) < limit:
+                continue
+            count = store.reset_limit(acc.name, auto=True)
+            done.append(acc.name)
+            print(f"[i] [{acc.name}] авто-обнуление лимита в {hour:02d}:00 (обнулений сегодня: {count}): "
+                  f"в очереди {store.deferred_count(acc.name)}, снова {limit} отправок", file=sys.stderr)
+            break
+    return done
+
+
 def build_forwarder(client, account: AccountConfig, store, paced, args):
     """Пересылка для конкретного аккаунта: свой получатель, свой лимит, свой счётчик.
 
@@ -1847,29 +2226,985 @@ def build_forwarder(client, account: AccountConfig, store, paced, args):
                      max_per_day=int(fwd.get("max_per_day", 100)),
                      fallback=fwd.get("fallback", "link"),
                      dry_run=args.forward_dry_run,
-                     account=account.name)
+                     account=account.name,
+                     queue_ttl_hours=float(fwd.get("queue_ttl_hours", 24) or 0),
+                     link_reply=bool(fwd.get("link_reply", True)))
+
+
+# Почему аккаунт не вошёл: {имя аккаунта: (тип ошибки, текст)}. Нужно, чтобы проход мог пропустить
+# сломанный аккаунт и честно сообщить об этом в бота, а не умирать целиком.
+CONNECT_FAILURES: dict[str, tuple[str, str]] = {}
+
+
+async def announce_join_failures(service, client, paced, account_name: str, sources, failures: dict) -> None:
+    """«Снимок» в бот, когда вступить или найти чат не вышло: ответ Telegram, сведения о чате,
+    последние сообщения (там обычно видна капча). Раз в несколько часов на чат, не каждый проход.
+    Если неудач сразу много (3 и больше) — одно сводное сообщение и подробный снимок первого чата:
+    иначе пришлось бы читать полтора десятка одинаковых сообщений."""
+    # Публичный чат с username читается и без вступления: «не участник» тут не поломка чтения, а только
+    # невозможность писать от аккаунта. Тревогу не шлём (сбой чтения всё равно виден в /accounts: «не прочиталось»).
+    readable = {t for t, info in failures.items()
+                if info.get("kind") == "NotMemberAfterJoin" and getattr(info.get("entity"), "username", None)}
+    if readable:
+        print(f"[i] «{account_name}»: публичных чатов, где аккаунт не участник, но чтение идёт без вступления: "
+              f"{len(readable)} — без тревоги", file=sys.stderr)
+        failures = {t: info for t, info in failures.items() if t not in readable}
+    titles = {src.target: (src.title or src.target) for src in sources}
+    due_check = getattr(service, "_due", None)
+    pending = {t: info for t, info in failures.items()
+               if due_check is None or due_check(f"join_fail:{account_name}:{t}")}
+    if not pending:
+        return
+
+    async def one(target: str, info: dict) -> None:
+        try:
+            snap = await join_snapshot(client, info, paced)
+        except Exception as exc:  # noqa: BLE001 - снимок не должен ронять проход
+            snap = {"facts": [], "messages": [], "notes": [f"снимок не собрался: {type(exc).__name__}"]}
+        await service.send(format_join_snapshot(account_name, titles.get(target) or target, info, snap),
+                           key=f"join_fail:{account_name}:{target}")
+
+    if len(pending) < 3:
+        for target, info in pending.items():
+            await one(target, info)
+        return
+    from collections import Counter
+    from html import escape
+    common = Counter(info.get("detail") or info.get("kind") or "?" for info in pending.values()).most_common(1)[0]
+    names = ", ".join(escape(str(titles.get(t) or t)) for t in pending)
+    text = (f"📸 Аккаунт «{escape(account_name)}»: не вышло войти или проверить {len(pending)} чатов за один проход.\n"
+            f"Чаще всего: {escape(common[0])} ({common[1]} из {len(pending)}).\n"
+            f"Чаты: {names}\n"
+            "Когда так сразу во многих чатах, дело обычно не в каждом чате, а в самом аккаунте "
+            "(новая сессия, ограничения Telegram — проверь аккаунт через @SpamBot). "
+            "Подробный снимок первого чата — следующим сообщением.")
+    first = next(iter(pending))
+    await service.send(text[:3900], key=f"join_fail_digest:{account_name}")
+    await one(first, pending[first])
+    store = getattr(service, "store", None)
+    if store is not None:                      # остальным чатам отдельных сообщений не нужно: ставим отметку
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for target in pending:
+            if target != first:
+                store.bot_state_set(f"service:join_fail:{account_name}:{target}", stamp)
+
+
+async def announce_joins(service, account_name: str, sources, resolved: dict, report: dict,
+                         failures: dict | None = None) -> None:
+    """Сообщение в бот: аккаунт вступил в чат или подал заявку (раз на событие, не каждый проход)."""
+    titles = {src.target: (src.title or src.target) for src in sources}
+    new_gave_up = take_gave_up(account_name)
+    for target, (code, note) in report.items():
+        label = (getattr(resolved.get(target), "title", None) or titles.get(target) or target)
+        if code == "requested":
+            await service.send(f"📨 Аккаунт «{account_name}» подал заявку на вступление в «{label}» — "
+                               f"ждёт одобрения админа (повтор не раньше чем через сутки).",
+                               key=f"join_request:{account_name}:{target}", force=True)
+        elif code == "gave_up":
+            if target in new_gave_up:        # только в момент отказа; дальше чат молча ждёт ручного вступления
+                await service.send(f"🛑 Аккаунт «{account_name}»: в «{label}» не принимают заявки (подано "
+                                   f"{JOIN_REQUEST_LIMIT} раз). Больше не подаю. Вступи вручную с другого "
+                                   f"аккаунта: {_manual_link(target)}",
+                                   key=f"join_gaveup:{account_name}:{target}", force=True)
+        elif code == "error" and note.startswith("вступил недавно"):
+            if failures and target in failures:
+                continue          # то же самое, но подробнее, расскажет «снимок»
+            await service.send(f"⚠️ Аккаунт «{account_name}» вступил в «{label}», но Telegram снова считает его "
+                               f"не участником (антибот/капча?). Повторно вступаю не чаще раза в сутки — "
+                               f"зайди в чат с этого аккаунта и пройди проверку.",
+                               key=f"join_flap:{account_name}:{target}")
+        elif code == "ok" and note.startswith("вступил"):
+            await service.send(f"➕ Аккаунт «{account_name}» вступил в «{label}».",
+                               key=f"join_done:{account_name}:{target}", force=True)
+
+
+async def probe_session_failure(client, session_path: str) -> str:
+    """Почему вход не удался: SessionFileEmpty (в файле нет ключа) или точный ответ Telegram на запрос о себе
+    (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedBanError …). Запасной вариант — SessionNotAuthorized."""
+    if not session_file_info(session_path)["has_key"]:
+        return "SessionFileEmpty"
+    try:
+        if not client.is_connected():
+            await client.connect()
+        from telethon.tl.functions.users import GetUsersRequest
+        from telethon.tl.types import InputUserSelf
+        await client(GetUsersRequest([InputUserSelf()]))
+    except Exception as probe:  # noqa: BLE001 - нужен только тип ответа
+        if type(probe).__name__ in SESSION_ERROR_TEXT:
+            return type(probe).__name__
+    return "SessionNotAuthorized"
+
+
+LOGIN_ATTEMPTS = 3            # сбой серверов Telegram при входе: столько попыток
+LOGIN_RETRY_PAUSE = 4.0       # пауза перед повтором, секунд (умножается на номер попытки)
+TRANSIENT_ALERT_PASSES = 3    # сколько проходов подряд вход не удаётся, прежде чем писать в бот
 
 
 async def connect_client(client, account: AccountConfig, args) -> None:
     """Вход в Telegram с понятными подсказками вместо трейсбеков."""
     try:
-        await client.start()
+        for attempt in range(LOGIN_ATTEMPTS):
+            try:
+                await client.start()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ not in TRANSIENT_LOGIN_KINDS or attempt == LOGIN_ATTEMPTS - 1:
+                    raise
+                print(f"[i] «{account.name}»: Telegram не ответил при входе ({type(exc).__name__}), "
+                      f"повтор {attempt + 2} из {LOGIN_ATTEMPTS}", file=sys.stderr)
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(LOGIN_RETRY_PAUSE * (attempt + 1))
     except Exception as exc:  # noqa: BLE001
         name = type(exc).__name__
+        if isinstance(exc, EOFError):
+            # Telethon не нашёл рабочий вход в файле сессии и спросил телефон, а в облаке вводить некому.
+            # Выясняем настоящую причину: нет ключа в файле — или Telegram его не признаёт (и как именно отвечает).
+            name = await probe_session_failure(client, f"{account.session}.session")
         message = {
+            **SESSION_ERROR_TEXT,
             "SessionPasswordNeededError": "Включён облачный пароль (2FA).",
             "PasswordHashInvalidError": "Облачный пароль указан неверно.",
             "PhoneCodeInvalidError": "Код из Telegram неверный или устарел (каждый новый запрос обнуляет предыдущий).",
             "PhoneNumberBannedError": "Этот номер заблокирован Telegram для API-входа.",
             "AuthKeyDuplicatedError": "Файл сессии повреждён (использовался с другого IP).",
         }.get(name, f"{name}: {exc}")
+        CONNECT_FAILURES[account.name] = (name, message)
         print(f"[!] Аккаунт «{account.name}» ({account.session}.session): {message}", file=sys.stderr)
-        if name in ("SessionPasswordNeededError", "PasswordHashInvalidError", "PhoneCodeInvalidError"):
+        if name in ("SessionPasswordNeededError", "PasswordHashInvalidError", "PhoneCodeInvalidError",
+                    "SessionNotAuthorized"):
             print("    Надёжный способ войти без кода и SMS:  start.bat --login-qr", file=sys.stderr)
         elif name == "AuthKeyDuplicatedError":
             print(f"    Удали файл {account.session}.session и войди заново: "
                   f"start.bat --login-qr --session {account.session}", file=sys.stderr)
         sys.exit(1)
+
+
+# --- что бот знает про аккаунты: кто вошёл, в каких чатах состоит, откуда сессия -----------------
+# Всё лежит в bot_state внутри базы (а база — в R2), поэтому панель видит это между проходами.
+# Ключи: account:<имя>:me / :login / :chats / :session — значения JSON.
+
+CHAT_STATUS_TEXT = {"ok": "читается", "deferred": "вступление отложено", "pending": "ждёт одобрения админа",
+                    "gave_up": "заявки не принимают, нужно вступить вручную",
+                    "not_member": "аккаунт не в чате", "error": "ошибка", "no_login": "аккаунт не вошёл"}
+
+
+def session_base(session: str) -> str:
+    """'sessions/second_session.session' -> 'second_session'."""
+    name = Path(str(session or "")).name
+    return name[:-len(".session")] if name.endswith(".session") else name
+
+
+def _state_json(store, key: str) -> dict:
+    try:
+        data = json.loads(store.bot_state_get(key) or "{}")
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _state_put(store, key: str, value: dict) -> None:
+    try:
+        store.bot_state_set(key, json.dumps(value, ensure_ascii=False))
+    except Exception as exc:                                  # noqa: BLE001 - справка не должна ронять проход
+        print(f"[!] не записал {key} в базу: {type(exc).__name__}", file=sys.stderr)
+
+
+def record_login(store, account_name: str, ok: bool, kind: str = "", text: str = "") -> bool:
+    """Помнит, вошёл ли аккаунт в этом проходе. True — аккаунт ВОССТАНОВИЛСЯ (до этого не входил)."""
+    key = f"account:{account_name}:login"
+    before = _state_json(store, key)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    state = {"ok": bool(ok), "ts": now}
+    if ok:
+        state["since"] = now if before.get("ok") is not True else before.get("since", now)
+    else:
+        state.update(kind=kind, text=text[:300],
+                     since=before.get("since", now) if before.get("ok") is False else now,
+                     last_ok=(before.get("ts") if before.get("ok") else before.get("last_ok")) or "")
+    _state_put(store, key, state)
+    return bool(ok and before.get("ok") is False)
+
+
+def _local_stamp(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%d.%m %H:%M")
+    except (TypeError, ValueError):
+        return "?"
+
+
+def record_session_key(store, account_name: str, info: dict) -> None:
+    """Отпечаток ключа сессии, с которым аккаунт РАБОТАЛ: потом видно, тот же это ключ, что умер, или файл подменили."""
+    if not info.get("has_key"):
+        return
+    key = f"account:{account_name}:key"
+    before = _state_json(store, key)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if before.get("id") == info["key_id"]:
+        before["ts"] = now
+        _state_put(store, key, before)
+    else:
+        _state_put(store, key, {"id": info["key_id"], "since": now, "ts": now})
+
+
+async def watch_account_security(service, client, store, account_name: str, every_minutes: float = 30.0) -> None:
+    """Пока аккаунт жив: снимок списка его сеансов и сообщения Telegram про входы.
+
+    Новый чужой сеанс — тревога с устройством, приложением, IP и страной. Всё лежит в bot_state:
+    когда сеанс умрёт, в бот уйдёт последний известный снимок (кто ещё сидел в аккаунте).
+    Ошибки здесь проход не роняют."""
+    key = f"account:{account_name}:auths"
+    state = _state_json(store, key)
+    try:
+        last = datetime.fromisoformat(state.get("ts") or "")
+        if (datetime.now(timezone.utc) - last).total_seconds() < every_minutes * 60:
+            return
+    except (TypeError, ValueError):
+        pass
+    try:
+        items = await fetch_authorizations(client)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[!] [{account_name}] список сеансов не получен: {type(exc).__name__}", file=sys.stderr)
+        return
+    new, gone = diff_authorizations(state.get("items"), items)
+    _state_put(store, key, {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "items": items})
+    for item in new:
+        if item.get("current"):
+            continue
+        await service.send(f"🚨 Новый вход в аккаунт «{account_name}»:\n{format_auth(item)}\n"
+                           f"Сейчас в аккаунте: {format_sessions_summary(sessions_summary(items, datetime.now(timezone.utc)))}.\n"
+                           "Если это не ты — Telegram → Настройки → Устройства → завершить этот сеанс и сменить "
+                           "облачный пароль. Радар (его сеанс помечен «ЭТО РАДАР») здесь ни при чём.",
+                           key=f"new_login:{account_name}:{item.get('hash')}", force=True)
+    previous = {i.get("hash"): i for i in state.get("items") or [] if isinstance(i, dict)}
+    for item in gone:
+        if previous.get(item.get("hash"), {}).get("current"):
+            continue
+        await service.send(f"ℹ️ В аккаунте «{account_name}» исчез сеанс: {format_auth(item)}",
+                           key=f"login_gone:{account_name}:{item.get('hash')}")
+    nkey = f"account:{account_name}:notices"
+    nstate = _state_json(store, nkey)
+    try:
+        notices, top = await fetch_login_notices(client, int(nstate.get("last_id") or 0))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[!] [{account_name}] сообщения Telegram не прочитаны: {type(exc).__name__}", file=sys.stderr)
+        return
+    _state_put(store, nkey, {"last_id": top})
+    if "last_id" not in nstate:
+        return                               # первый раз: только запоминаем, что уже было
+    for notice in notices:
+        await service.send(f"🔔 Telegram написал аккаунту «{account_name}» ({_local_stamp(notice['date'])}):\n"
+                           f"{notice['text']}", key=f"login_notice:{account_name}:{notice['id']}", force=True)
+
+
+def login_diagnosis(store, account_name: str, session_path: str, kind: str) -> str:
+    """Что известно о смерти сеанса: точная причина, когда радар был в аккаунте, тот ли это ключ,
+    кто ещё сидел в аккаунте на последнем снимке. Telegram не называет, кто завершил сеанс."""
+    lines = []
+    if kind in SESSION_ERROR_TEXT:
+        lines.append(f"Точная причина: {kind} — {SESSION_ERROR_TEXT[kind]}")
+    login = _state_json(store, f"account:{account_name}:login")
+    if login.get("last_ok"):
+        lines.append(f"Последний раз радар работал в аккаунте: {_local_stamp(login['last_ok'])}.")
+    info = session_file_info(session_path)
+    worked = _state_json(store, f"account:{account_name}:key")
+    if info["has_key"]:
+        same = ("тот же, что работал до сих пор — значит умер именно он" if worked.get("id") == info["key_id"]
+                else "ДРУГОЙ, не тот, что работал раньше (файл заменён)" if worked.get("id") else "раньше не записывался")
+        lines.append(f"Ключ в файле: {info['key_id']} — {same}.")
+    elif info["exists"]:
+        lines.append("В файле сессии нет ключа входа (файл пустой).")
+    snap = _state_json(store, f"account:{account_name}:auths")
+    items = [i for i in snap.get("items") or [] if isinstance(i, dict)]
+    if items:
+        mine = next((i for i in items if i.get("current")), {})
+        lines.append(f"Сеансы аккаунта на {_local_stamp(snap.get('ts', ''))} (последний снимок, пока радар был жив):")
+        for item in items:
+            fresh = (not item.get("current") and mine.get("created") and item.get("created", "") > mine["created"])
+            lines.append("  • " + format_auth(item) + (" · ПОЯВИЛСЯ ПОСЛЕ ВХОДА РАДАРА" if fresh else ""))
+    else:
+        lines.append("Снимка сеансов нет: радар начал его делать только сейчас, для этой смерти данных нет. "
+                     "Для следующих случаев всё будет сохранено.")
+    lines.append("Telegram не сообщает, кто и откуда завершил сеанс. Незнакомый сеанс в списке — это след; "
+                 "проверь Telegram → Настройки → Устройства. Если подозрения — смени облачный пароль.")
+    return "\n".join(lines)[:2600]
+
+
+# --- запасные аккаунты с Google Диска ---------------------------------------------------------------
+# Файл сессии, лежащий в папке Диска и не названный ни под один аккаунт, — запасной. Умер рабочий аккаунт
+# (ключ отозван, бан, сеанс завершён) — радар в этом же проходе берёт первый годный запасной (Telethon или
+# Pyrogram), проверяет вход и ставит его на место умершего. Использованный запасной больше не берётся.
+
+DEAD_SESSION_KINDS = {"AuthKeyUnregisteredError", "SessionRevokedError", "SessionExpiredError",
+                      "AuthKeyDuplicatedError", "UserDeactivatedError", "UserDeactivatedBanError",
+                      "PhoneNumberBannedError", "SessionNotAuthorized", "SessionFileEmpty",
+                      "SessionFileMissing"}
+SPARE_TRIES_PER_PASS = 3
+SPARE_RETRY_HOURS = 6.0
+SPARE_NOTES: dict[str, str] = {}          # {аккаунт: чем кончился поиск запасного} — для сообщения в бот
+
+
+def _drive_session_sync():
+    """deploy/session_sync.py: лежит рядом с обёрткой облака, в модуль монитора не входит."""
+    deploy = str(Path(__file__).resolve().parent / "deploy")
+    if deploy not in sys.path:
+        sys.path.insert(0, deploy)
+    import session_sync
+    return session_sync
+
+
+def _spare_context(store, accounts, exclude: str):
+    """(занятые чужими аккаунтами Telegram-id, отпечатки ключей чужих сессий)."""
+    ids, keys = set(), set()
+    for other in accounts:
+        if other.name == exclude:
+            continue
+        me_id = _state_json(store, f"account:{other.name}:me").get("id")
+        if me_id:
+            ids.add(int(me_id))
+        key_id = session_file_info(f"{other.session}.session").get("key_id")
+        if key_id:
+            keys.add(key_id)
+    return ids, keys
+
+
+async def adopt_spare_session(store, service, acc, accounts, args, api_id, api_hash, fetcher=None,
+                              client_factory=None, folder: str | None = None) -> bool:
+    """Подобрать запасной аккаунт вместо умершего acc. True — файл acc.session заменён рабочим запасным."""
+    SPARE_NOTES.pop(acc.name, None)
+    folder = (os.environ.get("SESSION_DRIVE_URL", "") if folder is None else folder).strip()
+    if not folder:
+        SPARE_NOTES[acc.name] = "запасные искать негде: не задана SESSION_DRIVE_URL (ссылка на папку Диска)"
+        return False
+    ss = _drive_session_sync()
+    fetch = fetcher or ss.fetch
+    try:
+        listing = ss.list_folder(ss.folder_id(folder), os.environ.get("GOOGLE_API_KEY", ""), fetcher=fetch)
+    except Exception as exc:  # noqa: BLE001
+        SPARE_NOTES[acc.name] = f"папка Диска не открылась ({type(exc).__name__})"
+        return False
+    mapping = {a.name: session_base(a.session) for a in accounts}
+    claimed = ss.claimed_names(listing, mapping, ss.file_names_from_env(dict(os.environ)))
+    claimed |= set(pinned_session_files(store, accounts, listing))      # файл закреплён за аккаунтом — не запасной
+    candidates = ss.spare_candidates(listing, claimed)
+    bad, used = _state_json(store, "spare:bad"), _state_json(store, "spare:used")
+    # отбраковка «по ошибке неизвестного типа» не вечная: через SPARE_RETRY_HOURS файл пробуют снова
+    # (сеть, временный сбой Telegram); вечны только понятные причины — не авторизован, тот же ключ/аккаунт
+    for key_, item_ in list(bad.items()):
+        if isinstance(item_, dict) and item_.get("retry"):
+            try:
+                age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(item_.get("at") or "")).total_seconds() / 3600
+            except (TypeError, ValueError):
+                age_h = SPARE_RETRY_HOURS + 1
+            if age_h >= SPARE_RETRY_HOURS:
+                bad.pop(key_)
+    other_ids, other_keys = _spare_context(store, accounts, acc.name)
+    dead_path = f"{acc.session}.session"
+    dead_key = session_file_info(dead_path).get("key_id")
+    was_missing = not Path(dead_path).exists()          # новому аккаунту файла не было вовсе
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    tried, skipped = 0, 0
+    fids: dict[str, str] = {}                 # отпечаток -> id файла на Диске (бот скрывает записи об удалённых файлах)
+
+    def _stamp_fids() -> None:
+        for table in (used, bad):
+            for key_, rec_ in table.items():
+                if isinstance(rec_, dict) and key_ in fids:
+                    rec_.setdefault("fid", fids[key_])
+    tmp_base = f"spare_try_{os.getpid()}"
+    tmp_path = Path(f"{tmp_base}.session")
+    make = client_factory or (lambda base: make_client(base, api_id, api_hash, delay=args.delay,
+                                                       proxy=acc.proxy or args.proxy))
+    for name, file_id in candidates:
+        if tried >= SPARE_TRIES_PER_PASS:
+            break
+        try:
+            data = fetch(ss.direct_url(file_id))
+        except Exception as exc:  # noqa: BLE001 - сеть: не клеймим файл негодным
+            print(f"[!] запасной «{name}»: не скачался ({type(exc).__name__})", file=sys.stderr)
+            continue
+        digest = ss.session_digest(data)
+        fids[digest] = file_id
+        if digest in bad or digest in used:
+            skipped += 1
+            continue
+        ok, why, info, final = ss.prepare_session(data)
+        if not ok:
+            bad[digest] = {"name": name, "why": why[:120], "at": now}
+            continue
+        ss._install(tmp_path, final)
+        key_id = session_file_info(tmp_path).get("key_id")
+        if key_id and (key_id == dead_key or key_id in other_keys):
+            bad[digest] = {"name": name, "at": now,
+                           "why": "тот же ключ, что у умершей или у работающей сессии"}
+            tmp_path.unlink(missing_ok=True)
+            continue
+        tried += 1
+        client, me, reason, retry_later = make(tmp_base), None, "", False
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+            else:
+                reason = "Telegram не признаёт этот вход (сеанс завершён или файл не авторизован)"
+        except (OSError, asyncio.TimeoutError) as exc:         # сеть/таймаут: файл ни в чём не виноват
+            reason = f"transient:{type(exc).__name__}"
+        except Exception as exc:  # noqa: BLE001
+            reason = f"{type(exc).__name__}: {str(exc)[:80]}"
+            retry_later = True
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        tmp_path.unlink(missing_ok=True)
+        for suffix in ("-journal", "-wal", "-shm"):
+            Path(f"{tmp_base}.session{suffix}").unlink(missing_ok=True)
+        if me is None and reason.startswith("transient:"):
+            print(f"[!] запасной «{name}»: сеть не дала проверить ({reason[10:]}) — попробуем в следующий проход",
+                  file=sys.stderr)
+            continue
+        if me is None:
+            bad[digest] = {"name": name, "why": reason or "не вошёл", "at": now}
+            if retry_later:
+                bad[digest]["retry"] = True
+            print(f"[!] запасной «{name}» не подошёл: {bad[digest]['why']}", file=sys.stderr)
+            continue
+        if getattr(me, "id", None) in other_ids:
+            bad[digest] = {"name": name, "at": now, "why": "это тот же Telegram-аккаунт, что уже работает под другим именем"}
+            continue
+        ss._install(Path(dead_path), final)
+        used[digest] = {"name": name, "account": acc.name, "at": now, "tg_id": getattr(me, "id", None),
+                        "tg_name": display_name(me), "format": info.get("format", "telethon"),
+                        "key": session_file_info(dead_path).get("key_id")}
+        _stamp_fids()
+        _state_put(store, "spare:used", used)
+        _state_put(store, "spare:bad", bad)
+        left = max(0, len(candidates) - len(used) - len(bad))
+        username = getattr(me, "username", None)
+        await service.send(
+            (f"🆕 Аккаунту «{acc.name}» не было файла сессии — поставлен свободный запасной аккаунт с Диска: файл «{name}» → "
+             if was_missing else
+             f"🔄 Аккаунт «{acc.name}» вышел — подобран запасной аккаунт с Диска: файл «{name}» → ")
+            + f"{display_name(me)}" + (f" @{username}" if username else "") + f" (id {me.id}). "
+            f"Он не состоит в прежних чатах «{acc.name}»: публичные чаты радар читает сразу и вступает в них "
+            f"сам (не больше 3 за проход), в приватные нужны заявки/приглашения. Запасных на Диске осталось: {left}.",
+            key=f"spare_used:{acc.name}:{digest}", force=True)
+        SPARE_NOTES[acc.name] = f"заменён запасным «{name}»"
+        print(f"[+] «{acc.name}»: поставлен запасной аккаунт «{name}» ({display_name(me)}, id {me.id})",
+              file=sys.stderr)
+        return True
+    _stamp_fids()
+    _state_put(store, "spare:bad", bad)
+    if not candidates:
+        SPARE_NOTES[acc.name] = ("запасных сессий на Диске нет: положи в ту же папку любой файл .session "
+                                 "(Telethon или Pyrogram) под другим именем — радар подберёт его сам")
+    else:
+        SPARE_NOTES[acc.name] = (f"запасные на Диске есть ({len(candidates)}), но годных нет: проверено в этот проход "
+                                 f"{tried}, раньше отбракованы {skipped}; причины — в /spares")
+    return False
+
+
+SPARE_NOT_WORN_OUT = {"SessionFileMissing", "SessionFileEmpty"}      # нет файла — это не «запасной отработал»
+
+
+async def mark_spare_dead(store, service, acc_name: str, kind: str, session_path: str | None = None) -> list[str]:
+    """Аккаунт снова вышел: запасной, который стоял на его месте, отработал — пометить и сказать в бот.
+
+    Возвращает имена файлов-запасных, помеченных отработавшими. Метка ставится один раз; если файл сессии
+    уже заменён другим (ключ не тот, что поставил радар), запасной не винится. На аккаунте работает только
+    последний поставленный запасной: прежние помечаются как заменённые, срок их работы — до замены."""
+    if kind in SPARE_NOT_WORN_OUT:
+        return []
+    used = _state_json(store, "spare:used")
+    current_key = session_file_info(session_path).get("key_id") if session_path else None
+    now_dt = datetime.now(timezone.utc)
+    mine = sorted(((d, i) for d, i in used.items() if isinstance(i, dict) and i.get("account") == acc_name),
+                  key=lambda x: str(x[1].get("at") or ""))
+    open_items = [(d, i) for d, i in mine if not i.get("died_at")]
+    if not open_items:
+        return []
+    last_digest, last_item = mine[-1]
+    if last_item.get("died_at"):                    # последний уже помечен — старые хвосты не трогаем
+        return []
+    if last_item.get("key") and current_key and last_item["key"] != current_key:
+        return []
+    marked: list[tuple[str, dict, str, str]] = []   # (digest, item, died_at, kind)
+    for index, (digest, item) in enumerate(mine):
+        if item.get("died_at"):
+            continue
+        if digest == last_digest:
+            login = _state_json(store, f"account:{acc_name}:login")
+            since = str(login.get("since") or "") if login.get("ok") is False else ""
+            # аккаунт уже не входил в прошлых проходах — запасной умер тогда, а не когда мы это заметили
+            died_at = since if since and since > str(item.get("at") or "") else now_dt.isoformat(timespec="seconds")
+            died_kind = kind
+        else:
+            died_at, died_kind = mine[index + 1][1].get("at") or now_dt.isoformat(timespec="seconds"), "replaced"
+        item["died_at"], item["died_kind"] = died_at, died_kind
+        marked.append((digest, item, died_at, died_kind))
+    _state_put(store, "spare:used", used)
+    bad = _state_json(store, "spare:bad")
+    scan = _state_json(store, "spare:scan")
+    taken = ({v.get("name") for v in used.values() if isinstance(v, dict)}
+             | {v.get("name") for v in bad.values() if isinstance(v, dict)})
+    free = [n for n in scan.get("free", []) if n not in taken]
+
+    def lived_text(item, died_at) -> str:
+        try:
+            hours = (datetime.fromisoformat(died_at) - datetime.fromisoformat(item.get("at") or "")).total_seconds() / 3600
+            return f"{hours:.0f} ч" if hours >= 1 else "меньше часа"
+        except (TypeError, ValueError):
+            return "срок неизвестен"
+    older = [f"«{i.get('name')}» ({lived_text(i, da)})" for d, i, da, dk in marked if d != last_digest]
+    text = (f"🪦 Запасной «{last_item.get('name')}» отработал: аккаунт «{acc_name}» снова вышел ({kind}), "
+            f"проработал {lived_text(last_item, marked[-1][2])}. ")
+    if older:
+        text += f"Раньше на «{acc_name}» уже отработали и были заменены: {', '.join(older)}. "
+    text += (f"Удали эти файлы с Диска и положи новые запасные. Свободных запасных до замены: {len(free)}. "
+             f"Весь список — /spares.")
+    await service.send(text, key=f"spare_dead:{last_digest}", force=True)
+    return [str(i.get("name")) for _d, i, _da, _dk in marked]
+
+
+PINNED_NAME_RE = re.compile(r"^(\d{5,})[_.\-]")
+
+
+def pinned_session_files(store, accounts, listing: dict[str, str]) -> dict[str, str]:
+    """Файлы Диска, названные по Telegram-id рабочего аккаунта («8125160821_pyrogram.session»): закреплены за ним.
+
+    Это не запасные: их не пробуют, не отбраковывают и не предлагают удалить. Возвращает {имя файла: аккаунт}."""
+    ids: dict[str, str] = {}
+    for acc in accounts:
+        me_id = _state_json(store, f"account:{acc.name}:me").get("id")
+        if me_id:
+            ids[str(me_id)] = acc.name
+    out: dict[str, str] = {}
+    for name in listing:
+        match = PINNED_NAME_RE.match(name) if name.lower().endswith(".session") else None
+        if match and match.group(1) in ids:
+            out[name] = ids[match.group(1)]
+    return out
+
+
+def release_replaced_spares(store, accounts, min_age_minutes: float = 15.0) -> list[str]:
+    """Запасной снят с аккаунта (в аккаунте другой Telegram-id: файл заменили вручную) — он не обязательно мёртв.
+
+    Такую запись убираем из «поставленных»: файл снова годится в запасные, и радар сам проверит, жив ли он
+    (если нет — он попадёт в «не подошли»). Только последний запасной аккаунта; свежие записи не трогаем
+    (id аккаунта мог ещё не обновиться после установки)."""
+    used = _state_json(store, "spare:used")
+    now_dt = datetime.now(timezone.utc)
+    freed: list[str] = []
+    for acc in accounts:
+        mine = sorted(((d, i) for d, i in used.items() if isinstance(i, dict) and i.get("account") == acc.name),
+                      key=lambda x: str(x[1].get("at") or ""))
+        if not mine:
+            continue
+        digest, item = mine[-1]
+        me_id = _state_json(store, f"account:{acc.name}:me").get("id")
+        if item.get("died_at") or not me_id or not item.get("tg_id") or int(me_id) == int(item["tg_id"]):
+            continue
+        try:
+            age = (now_dt - datetime.fromisoformat(item.get("at") or "")).total_seconds() / 60
+        except (TypeError, ValueError):
+            age = min_age_minutes + 1
+        if age < min_age_minutes:
+            continue
+        used.pop(digest)
+        freed.append(str(item.get("name")))
+    if freed:
+        _state_put(store, "spare:used", used)
+        print(f"[i] запасные сняты с аккаунтов вручную и снова свободны: {', '.join(freed)}", file=sys.stderr)
+    return freed
+
+
+def _reconcile_spare_files(store, ss, listing: dict[str, str], fetch, max_downloads: int = 8,
+                           skip: set[str] | None = None) -> None:
+    """Записи о запасных (spare:used/bad) без id файла: найти файл по имени и сверить отпечаток.
+
+    Тот же отпечаток — запоминаем id; другой — под этим именем уже лежит новый файл, старый удалён (gone).
+    Нужно, чтобы /spares не писал про аккаунты, которых на Диске уже нет."""
+    changed, cache, downloads = False, {}, 0
+    for table_key in ("spare:used", "spare:bad"):
+        table = _state_json(store, table_key)
+        for digest, rec in table.items():
+            if not isinstance(rec, dict) or rec.get("fid") or rec.get("gone"):
+                continue
+            name = rec.get("name")
+            if name not in listing or name in (skip or ()):
+                continue                          # файла нет вовсе — бот скроет по имени; закреплённые не трогаем
+            if name not in cache:
+                if downloads >= max_downloads:
+                    continue
+                downloads += 1
+                try:
+                    cache[name] = ss.session_digest(fetch(ss.direct_url(listing[name])))
+                except Exception:  # noqa: BLE001 - сеть: проверим в следующий раз
+                    continue
+            if cache[name] == digest:
+                rec["fid"] = listing[name]
+            else:
+                rec["gone"] = True
+            changed = True
+        if changed:
+            _state_put(store, table_key, table)
+        changed = False
+
+
+async def scan_spares(store, accounts, fetcher=None, folder: str | None = None, every_minutes: float = 30.0) -> None:
+    """Раз в полчаса: сколько свободных файлов-запасных лежит на Диске (для /spares). Ошибки проход не роняют."""
+    folder = (os.environ.get("SESSION_DRIVE_URL", "") if folder is None else folder).strip()
+    if not folder:
+        return
+    state = _state_json(store, "spare:scan")
+    try:
+        if (datetime.now(timezone.utc) - datetime.fromisoformat(state.get("ts") or "")).total_seconds() < every_minutes * 60:
+            return
+    except (TypeError, ValueError):
+        pass
+    result = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "free": [], "error": ""}
+    try:
+        release_replaced_spares(store, accounts)
+        ss = _drive_session_sync()
+        listing = ss.list_folder(ss.folder_id(folder), os.environ.get("GOOGLE_API_KEY", ""), fetcher=fetcher or ss.fetch)
+        mapping = {a.name: session_base(a.session) for a in accounts}
+        claimed = ss.claimed_names(listing, mapping, ss.file_names_from_env(dict(os.environ)))
+        pinned = pinned_session_files(store, accounts, listing)
+        claimed |= set(pinned)
+        result["free"] = [name for name, _id in ss.spare_candidates(listing, claimed)]
+        result["claimed"] = sorted(claimed)
+        result["pinned"] = pinned
+        if listing:         # пустой ответ — это и «папка пуста», и «доступ закрыт»: по нему ничего не скрываем
+            result["names"] = sorted(listing)
+            result["ids"] = sorted(listing.values())
+            _reconcile_spare_files(store, ss, listing, fetcher or ss.fetch, skip=set(pinned))
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+    _state_put(store, "spare:scan", result)
+
+
+def wanted_profile_name(acc, me, store, accounts) -> tuple[str, str] | None:
+    """Какое имя профиля нужно аккаунту по настройке profile_name (None — не трогать)."""
+    from profile_names import pick_name, split_name
+    setting = getattr(acc, "profile_name", None)
+    if not setting or setting is False:
+        return None
+    taken = set()
+    for other in accounts:
+        if other.name == acc.name:
+            continue
+        done = _state_json(store, f"account:{other.name}:profile")
+        if done.get("first"):
+            taken.add(f"{done['first']} {done.get('last', '')}".strip())
+    if isinstance(setting, (list, tuple)):
+        options = [str(x) for x in setting if str(x).strip()]
+        options = [x for x in options if x.strip().lower() not in {t.lower() for t in taken}] or options
+        if not options:
+            return None
+        index = int(hashlib.sha256(f"{acc.name}|{getattr(me, 'id', '')}".encode()).hexdigest(), 16) % len(options)
+        return split_name(options[index])
+    if isinstance(setting, str) and setting.strip().lower() not in ("auto", "авто", "true", "1", "yes"):
+        return split_name(setting)
+    return pick_name(f"{acc.name}|{getattr(me, 'id', '')}", taken)
+
+
+async def apply_profile_name(client, store, service, acc, me, accounts, paced=None, retry_hours: float = 6.0) -> bool:
+    """Ставит имя профиля аккаунта, если так настроено (profile_name). Один раз на Telegram-аккаунт.
+
+    Не воюем с владельцем: если имя уже ставили этому id (или настройка не менялась), повторно не трогаем.
+    Сбой не роняет проход: повтор не чаще раза в retry_hours."""
+    want = wanted_profile_name(acc, me, store, accounts)
+    if want is None:
+        return False
+    first, last = want
+    key = f"account:{acc.name}:profile"
+    state = _state_json(store, key)
+    signature = f"{first} {last}".strip()
+    same_id = state.get("tg_id") == getattr(me, "id", None)
+    if same_id and state.get("first") is not None and not state.get("error") and state.get("setting") == _profile_setting_key(acc):
+        return False
+    if state.get("error") and same_id:
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(state.get("at") or "")).total_seconds() < retry_hours * 3600:
+                return False
+        except (TypeError, ValueError):
+            pass
+    if (getattr(me, "first_name", "") or "", getattr(me, "last_name", "") or "") == (first, last):
+        _state_put(store, key, {"tg_id": me.id, "first": first, "last": last, "setting": _profile_setting_key(acc),
+                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        return False
+    from telethon.tl.functions.account import UpdateProfileRequest
+    old = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip() or "без имени"
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        if paced is not None:
+            await call(lambda: client(UpdateProfileRequest(first_name=first, last_name=last)), paced,
+                       label=f"profile_name({acc.name})")
+        else:
+            await client(UpdateProfileRequest(first_name=first, last_name=last))
+    except Exception as exc:  # noqa: BLE001
+        _state_put(store, key, {"tg_id": getattr(me, "id", None), "first": state.get("first"), "last": state.get("last", ""),
+                                "setting": _profile_setting_key(acc), "error": type(exc).__name__, "at": now})
+        print(f"[!] [{acc.name}] имя профиля не изменено: {type(exc).__name__}", file=sys.stderr)
+        return False
+    _state_put(store, key, {"tg_id": me.id, "first": first, "last": last, "was": old,
+                            "setting": _profile_setting_key(acc), "at": now})
+    try:
+        me.first_name, me.last_name = first, last
+    except Exception:  # noqa: BLE001
+        pass
+    await service.send(f"✏️ Имя аккаунта «{acc.name}» изменено: {old} → {signature}. "
+                       f"Ставится один раз на аккаунт; @username и телефон не менялись.",
+                       key=f"profile_name:{acc.name}:{getattr(me, 'id', '')}", force=True)
+    print(f"[+] [{acc.name}] имя профиля: {old} → {signature}", file=sys.stderr)
+    return True
+
+
+def _profile_setting_key(acc) -> str:
+    return hashlib.sha256(json.dumps(getattr(acc, "profile_name", None), ensure_ascii=False,
+                                     sort_keys=True, default=str).encode()).hexdigest()[:8]
+
+
+SETUP_FLOOD_CAP = 45.0            # сколько секунд максимум спим по FloodWait при разборе чатов и вступлениях
+HOUSEKEEPING_MIN_LEFT = 25.0      # служебные запросы после чтения — только если до конца прохода осталось больше
+
+
+def record_read_health(store, account_name: str, monitor, timing: dict | None = None) -> dict:
+    """Как прошло чтение чатов аккаунта в этот проход: сколько чатов в работе, сколько не прочиталось и почему.
+
+    Раньше такие сбои шли только в лог, а «ошибок за сутки 0» и пульс говорили, что всё хорошо."""
+    kinds: dict[str, int] = {}
+    for _target, kind in getattr(monitor, "read_failures", []):
+        kinds[kind] = kinds.get(kind, 0) + 1
+    resolved = len(getattr(monitor, "meta", {}) or {})
+    total = len(getattr(monitor, "sources", []) or [])
+    left = len(getattr(monitor, "catchup_left", []) or [])
+    failed = len(getattr(monitor, "read_failures", []) or [])
+    data = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "chats": total, "resolved": resolved,
+            "unresolved": max(0, total - resolved), "failed": failed, "left": left, "kinds": kinds,
+            "example": (getattr(monitor, "read_failures", None) or [("", "")])[0][0]}
+    if timing:
+        data["timing"] = timing
+    # Что с вступлением в чатах, которые не прочитались: без этого «закрытый чат» ничего не говорит о причине.
+    status_of = {item.get("target"): item.get("status") for item in
+                 _state_json(store, f"account:{account_name}:chats").get("items", []) if isinstance(item, dict)}
+    by_status: dict[str, int] = {}
+    for target, _kind in getattr(monitor, "read_failures", []) or []:
+        code = status_of.get(target) or "?"
+        by_status[code] = by_status.get(code, 0) + 1
+    if by_status:
+        data["failed_by_status"] = by_status
+        data["failed_examples"] = [t for t, _k in (getattr(monitor, "read_failures", []) or [])[:6]]
+    # Почему не все чаты из конфига в работе: сколько ждёт разбора, сколько с ошибкой, заявок и т. д. (по статусам /chats)
+    items = [i for i in _state_json(store, f"account:{account_name}:chats").get("items", []) if isinstance(i, dict)]
+    not_ok: dict[str, int] = {}
+    notes: dict[str, str] = {}
+    for item in items:
+        code = str(item.get("status") or "?")
+        if code != "ok":
+            not_ok[code] = not_ok.get(code, 0) + 1
+            notes.setdefault(code, str(item.get("note") or "")[:90])
+    if not_ok:
+        data["unresolved_by_status"] = not_ok
+        data["unresolved_notes"] = notes
+    _state_put(store, f"account:{account_name}:reads", data)
+    return data
+
+
+JOIN_STATUS_TEXT = {
+    "ok": "аккаунт числится участником, но чат читать не даёт (бан в чате, чат закрыт или удалён)",
+    "deferred": "вступление ждёт очереди (не больше 3 вступлений за проход)",
+    "requested": "заявка подана, ждёт админа",
+    "pending": "заявка подана, ждёт админа",
+    "gave_up": "заявки не принимают (подано 5 раз) — нужно вступить вручную с другого аккаунта",
+    "not_member": "аккаунт не состоит в чате",
+    "error": "вступить не вышло (причина — в /chats)",
+}
+
+
+_CHAT_CODE_SHORT = {"deferred": "отложены (дойдут в следующие проходы)", "error": "не разрешились (ошибка)",
+                    "pending": "заявка ждёт админа", "requested": "заявка подана", "gave_up": "заявки не принимают",
+                    "not_member": "аккаунт не в чате", "no_login": "аккаунт не вошёл"}
+
+
+def read_health_text(health: dict, today: int, average: float) -> str:
+    """Короткий текст для тревоги и /accounts: что известно про чтение."""
+    parts = [f"сегодня прочитано {today}" + (f" (обычно ≈{average:.0f} в день)" if average else "")]
+    if health:
+        parts.append(f"чатов в конфиге {health.get('chats', 0)}, доступно аккаунту {health.get('resolved', 0)}")
+        if health.get("failed"):
+            kinds = ", ".join(f"{kind} ×{count}" for kind, count in (health.get("kinds") or {}).items())
+            parts.append(f"не прочиталось {health['failed']}: {kinds}")
+    text = "; ".join(parts)
+    unresolved = (health or {}).get("unresolved_by_status") or {}
+    if unresolved:
+        notes = (health or {}).get("unresolved_notes") or {}
+        why_not = "; ".join(f"{count} — {_CHAT_CODE_SHORT.get(code, code)}" + (f" («{notes[code]}»)" if notes.get(code) and code == "error" else "")
+                            for code, count in sorted(unresolved.items(), key=lambda kv: -kv[1]))
+        text += f".\nНе в работе: {why_not}"
+    timing = (health or {}).get("timing") or {}
+    if timing:
+        text += (f".\nПоследний проход: подготовка чатов {timing.get('setup_s', 0)} с, чтение {timing.get('read_s', 0)} с"
+                 + (f", Telegram заставил ждать {timing['slept_s']} с ({timing.get('flood_label') or '?'})"
+                    if int(timing.get("slept_s") or 0) else ""))
+    by_status = health.get("failed_by_status") if health else None
+    if by_status:
+        why = "; ".join(f"{count} — {JOIN_STATUS_TEXT.get(code, 'статус ' + code)}"
+                        for code, count in sorted(by_status.items(), key=lambda kv: -kv[1]))
+        text += f".\nПо закрытым чатам: {why}"
+        examples = health.get("failed_examples") or []
+        if examples:
+            text += f".\nНапример: {', '.join(examples[:5])}"
+    return text
+
+
+async def check_reading_stalled(service, store, account_name: str, hour: int | None = None) -> bool:
+    """Тревога в бот: аккаунт вошёл, но ничего не читает (раз в сутки на аккаунт)."""
+    today, average = store.account_reads(account_name)
+    hour = datetime.now().astimezone().hour if hour is None else hour
+    if not reading_stalled(today, average, hour):
+        return False
+    health = _state_json(store, f"account:{account_name}:reads")
+    day = datetime.now().astimezone().strftime("%Y-%m-%d")
+    await service.send(
+        f"⚠️ Аккаунт «{account_name}» на связи, но сегодня не прочитал ни одного нового сообщения: "
+        f"{read_health_text(health, today, average)}.\n"
+        "Так бывает, если аккаунт новый и не состоит в чатах, Telegram ограничил (заморозил) его или чаты "
+        "стали недоступны. Что смотреть: /chats (статус каждого чата), /security (кто ещё в аккаунте), "
+        "в Telegram — Настройки → Устройства и сообщения от @Telegram/@SpamBot.",
+        key=f"read_stalled:{account_name}:{day}", force=True)
+    return True
+
+
+def record_account_me(store, account_name: str, me) -> None:
+    """Telegram-аккаунт под этим именем: id, имя, @username — чтобы в боте не гадать, кто это."""
+    _state_put(store, f"account:{account_name}:me", {
+        "id": getattr(me, "id", None), "name": display_name(me),
+        "username": getattr(me, "username", None) or "",
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+
+
+def is_protected(entity) -> bool:
+    """В чате отключено сохранение контента (noforwards): пересылать оттуда нельзя, уйдёт текстом со ссылкой."""
+    return getattr(entity, "noforwards", False) is True
+
+
+SHORT_FLOOD_SECONDS = 60     # такие паузы Telegram — обычное дело (вступление, поиск ника): радар сам подождал и пошёл дальше
+
+
+def record_flood(store, label: str, seconds: float, wait: float) -> None:
+    """FloodWait в базу. Пульс «flood» пишем всегда (панель покажет «ограничение до …»); в журнал ошибок
+    (/errors) — только долгие паузы: короткие (3–9 с при вступлении) радар отрабатывает сам и они лишь забивают список."""
+    until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).astimezone().strftime("%H:%M")
+    try:
+        store.log_heartbeat("flood", detail=f"{label}: до {until}")
+        if seconds > SHORT_FLOOD_SECONDS:
+            store.log_error("FloodWaitError", f"{label}: Telegram просит {int(seconds)} с, ждём до {until}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[!] не записал FloodWait в базу: {type(exc).__name__}", file=sys.stderr)
+
+
+def record_account_chats(store, account_name: str, sources, resolved: dict | None = None,
+                         report: dict | None = None, no_login: bool = False) -> list[tuple[str, str]]:
+    """Чаты аккаунта: цель из конфига, название, Telegram-id чата, статус (/chats в боте).
+
+    no_login — аккаунт не вошёл: берём конфиг, а id и названия оставляем из прошлого прохода.
+    Возвращает [(цель, название)] чатов, где запрет пересылки обнаружен ВПЕРВЫЕ (сообщить в бот)."""
+    key = f"account:{account_name}:chats"
+    previous = {item.get("target"): item for item in _state_json(store, key).get("items", [])
+                if isinstance(item, dict)}
+    resolved = resolved or {}
+    report = report or {}
+    items = []
+    newly: list[tuple[str, str]] = []
+    for source in sources:
+        target = source.target
+        old = previous.get(target, {})
+        entity = resolved.get(target)
+        if no_login:
+            code, note = "no_login", ""
+        else:
+            code, note = report.get(target, ("ok", "") if entity is not None else ("error", ""))
+        title = (getattr(entity, "title", None) or getattr(entity, "first_name", None)
+                 or source.title or old.get("title") or "")
+        chat_id = peer_id(entity) if entity is not None else old.get("id")
+        protected = is_protected(entity) if entity is not None else bool(old.get("protected"))
+        if protected and entity is not None and not old.get("protected"):
+            newly.append((target, str(title)))
+        items.append({"target": target, "title": str(title), "id": chat_id,
+                      "status": code, "note": note, "protected": protected})
+    _state_put(store, key, {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            "items": items})
+    return newly
+
+
+async def announce_protected(service, account_name: str, newly: list[tuple[str, str]]) -> None:
+    """Один раз на чат: в нём запрещена пересылка, находки оттуда придут текстом со ссылкой."""
+    for target, title in newly:
+        await service.send(f"🔒 В чате «{title}» ({target}) запрещена пересылка и копирование. "
+                           f"Аккаунт «{account_name}» читает его, но находки оттуда придут в бот не пересылкой, "
+                           f"а текстом со ссылкой на сообщение. Все такие чаты: /protected",
+                           key=f"protected:{account_name}:{target}", force=True)
+
+
+async def scan_protected_dialogs(client, store, account_name: str, paced, max_age_hours: float = 24.0,
+                                 limit: int = 800) -> dict | None:
+    """Все подписки аккаунта: у каких отключено сохранение контента. Раз в сутки, результат — /protected.
+
+    Один запрос списка диалогов (по 100 штук за вызов), поэтому дёшево. Любая ошибка не роняет проход."""
+    key = f"account:{account_name}:protected"
+    previous = _state_json(store, key)
+    try:
+        last = datetime.fromisoformat(previous["ts"])
+        if (datetime.now(timezone.utc) - last).total_seconds() < max_age_hours * 3600.0:
+            return None
+    except (KeyError, ValueError, TypeError):
+        pass
+    try:
+        dialogs = await call(lambda: client.get_dialogs(limit=limit), paced, label="get_dialogs")
+    except Exception as exc:                                   # noqa: BLE001
+        print(f"[!] подписки аккаунта «{account_name}» не прочитались: {type(exc).__name__}", file=sys.stderr)
+        return None
+    items, scanned = [], 0
+    for dialog in dialogs or []:
+        entity = getattr(dialog, "entity", None)
+        if type(entity).__name__ not in ("Channel", "Chat"):
+            continue
+        scanned += 1
+        if is_protected(entity):
+            items.append({"title": str(getattr(entity, "title", "") or ""),
+                          "username": getattr(entity, "username", None) or "",
+                          "id": peer_id(entity),
+                          "kind": "канал" if getattr(entity, "broadcast", False) else "группа"})
+    result = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "scanned": scanned, "items": items}
+    _state_put(store, key, result)
+    print(f"[i] «{account_name}»: подписок {scanned}, с запретом пересылки {len(items)}", file=sys.stderr)
+    return result
+
+
+def import_session_sync(store, accounts, path: str = "session_sync.json") -> dict:
+    """Отчёт облачной обёртки о подгрузке сессий по ссылкам -> bot_state (для /accounts).
+
+    Возвращает {имя аккаунта: запись} только для аккаунтов, у которых ссылка задана."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    out = {}
+    for acc in accounts:
+        entry = sessions.get(session_base(acc.session))
+        if not isinstance(entry, dict) or entry.get("status") == "skipped":
+            continue
+        entry = dict(entry, checked=data.get("ts", ""))
+        _state_put(store, f"account:{acc.name}:session", entry)
+        out[acc.name] = entry
+    return out
 
 
 async def print_topics_of_source(client, acc, source: "Source", entity, paced, args) -> bool:
@@ -2297,9 +3632,12 @@ class ServiceNotify:
     def pass_summary(now: datetime, seconds: float, read: int, found: int, forwarded: int,
                      per_account: list, errors: int, db_total: str,
                      gap_minutes: float | None = None, expected_minutes: float = 0.0,
-                     leftover: list | None = None, seen_before: int | None = None) -> str:
+                     leftover: list | None = None, seen_before: int | None = None,
+                     leftover_by: list | None = None) -> str:
         """Текст сводки прохода. Коротко: чтобы читалось с телефона за пару секунд."""
-        lines = [f"Проход {now.strftime('%d.%m %H:%M')} UTC, {seconds:.0f} с",
+        local = now.astimezone()
+        zone = "МСК" if local.utcoffset() == timedelta(hours=3) else (local.tzname() or "UTC")
+        lines = [f"Проход {local.strftime('%d.%m %H:%M')} {zone}, {seconds:.0f} с",
                  f"• новых сообщений {read}, найдено {found}, переслано {forwarded}"]
         if seen_before:
             lines.append(f"• уже видели {seen_before} — повторно не смотрим")
@@ -2311,8 +3649,9 @@ class ServiceNotify:
             lines.append(f"• предыдущий проход был {gap_minutes:.0f} мин назад "
                          f"(обычно {expected_minutes:.0f}) — радар простаивал")
         if leftover:
-            lines.append(f"• не успел прочитать {len(leftover)} чатов: время прохода вышло — "
-                         f"дойдут в следующий раз (порядок чатов случайный)")
+            by = ", ".join(f"{name} {left} из {total}" for name, left, total in (leftover_by or []) if left)
+            lines.append(f"• не успел прочитать {len(leftover)} чатов" + (f" ({by})" if by else "")
+                         + ": время прохода вышло — дойдут в следующий раз (порядок чатов случайный)")
         return "\n".join(lines)
 
     @staticmethod
@@ -2341,7 +3680,8 @@ def rotate_runners(runners: list, store) -> list:
 
 
 async def answer_pending_commands(store, accounts, stats_file: str = "stats.txt",
-                                  transport=None) -> int:
+                                  transport=None, buckets: dict | None = None,
+                                  sources: list[Source] | None = None) -> int:
     """Раз в проход забираем команды хозяина из Telegram и отвечаем на них.
 
     В схеме B отдельной панели нет — контейнер живёт ровно один проход, — поэтому
@@ -2352,9 +3692,13 @@ async def answer_pending_commands(store, accounts, stats_file: str = "stats.txt"
     Обработчики команд уже написаны в bot_panel (16 штук: /status, /last, /sources,
     /limits, /errors, /cost…), поэтому здесь только доставка апдейтов до них.
     """
-    from bot_panel import BotPanel
+    from bot_panel import AccountView, BotPanel
 
-    panel = BotPanel(store, accounts=accounts, mode="B", panel_only=True,
+    panel_accounts = accounts
+    if buckets is not None:
+        panel_accounts = [AccountView.from_config(acc, len(buckets.get(acc.name, []))) for acc in accounts]
+    panel_titles = titles_by_key(sources or []) if sources is not None else None
+    panel = BotPanel(store, accounts=panel_accounts, titles=panel_titles, mode="B", panel_only=True,
                      stats_file=stats_file, transport=transport)
     ok, why = panel.ready()
     if not ok:
@@ -2397,6 +3741,30 @@ def env_flag(name: str, default: bool = True) -> bool:
     if raw in ("0", "off", "false", "no", "нет", "выкл"):
         return False
     return default
+
+
+async def handle_tg_commands(args, store, accounts, label: str = "",
+                             buckets: dict | None = None,
+                             sources: list[Source] | None = None) -> int:
+    """Разбор команд из Telegram с понятным логом; ошибка бота проход не роняет."""
+    if not getattr(args, "once", False):
+        return 0
+    if not tg_commands_enabled(args):
+        # молчание выглядит как поломка: пишем причину, а не просто ничего
+        if label != "в конце прохода":
+            print(f"[i] команды из Telegram выключены: {tg_commands_reason(args)}", file=sys.stderr)
+        return 0
+    try:
+        answered = await answer_pending_commands(store, accounts, stats_file=args.stats_file,
+                                                 buckets=buckets, sources=sources)
+        if answered:
+            print(f"[i] ответили на команд из Telegram ({label}): {answered}", file=sys.stderr)
+        return answered
+    except Exception as exc:                                  # не роняем проход из-за бота
+        print(f"[!] команды из Telegram не обработаны: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        store.log_error("TgCommands", f"{type(exc).__name__}: {exc}"[:300])
+        return 0
 
 
 def tg_commands_enabled(args) -> bool:
@@ -2528,12 +3896,7 @@ async def async_main(args) -> None:
 
     # FloodWait из core_telegram.call падает в базу: панель покажет «ограничение до 22:10» (ТЗ §7.3)
     def flood_to_db(label: str, seconds: float, wait: float) -> None:
-        until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).astimezone().strftime("%H:%M")
-        try:
-            store.log_heartbeat("flood", detail=f"{label}: до {until}")
-            store.log_error("FloodWaitError", f"{label}: Telegram просит {int(seconds)} с, ждём до {until}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[!] не записал FloodWait в базу: {type(exc).__name__}", file=sys.stderr)
+        record_flood(store, label, seconds, wait)
 
     add_flood_hook(flood_to_db)
 
@@ -2714,13 +4077,62 @@ async def async_main(args) -> None:
     # выключатель радара: RADAR_ON=0 в Variables воркера — и проходы встают, без деплоя
     if not env_flag("RADAR_ON", True):
         print("[i] радар выключен переменной RADAR_ON=0 — проход пропущен. "
-              "Включить: Variables → RADAR_ON=1, затем GET /restart", file=sys.stderr)
+              "Включить: Variables → RADAR_ON=1", file=sys.stderr)
         return
     if args.once:
         print(f"[i] выключатели: RADAR_ON=1, TG_COMMANDS={int(tg_commands_enabled(args))} "
               f"(правятся в Variables воркера, 0 — выкл, 1 — вкл)", file=sys.stderr)
 
+    # служебные сообщения — в TG_NOTIFY_CHAT (сводка прохода, падения). Находки идут
+    # отдельно: пересылкой аккаунта получателю из sources.yaml (forward.to).
+    service = ServiceNotify(store, mode=args.service_notify, every_hours=args.service_every)
+    if not service.enabled:
+        print(f"[i] служебные сообщения выключены: {service.why_disabled()}", file=sys.stderr)
+
+    # Команды бота — ПЕРВЫМ делом: до входа в аккаунты и чтения чатов. Раньше их разбирали только
+    # в конце прохода, и если проход обрывался или аккаунт не входил, бот молчал на /status
+    # и /version часами. Так ответ приходит в течение одного интервала cron в любом случае.
+    if args.once:
+        await handle_tg_commands(args, store, accounts, label="в начале прохода",
+                                 buckets=buckets, sources=sources)
+
+    # Сессии, подгруженные облачной обёрткой по ссылке (Google Диск): запоминаем для /accounts
+    # и сообщаем в бот, когда поставлена новая версия или ссылка перестала работать.
+    synced = import_session_sync(store, accounts)
+    await scan_spares(store, accounts)
+    for acc_name, entry in synced.items():
+        if entry.get("status") == "imported":
+            await service.send(
+                f"🔄 Сессия аккаунта «{acc_name}» подгружена с Google Диска (версия "
+                f"{entry.get('sha', '?')}) и уже стоит в работе. Если вход пройдёт — следующим "
+                f"сообщением придёт подтверждение; если нет — причина в /accounts.",
+                key=f"session_imported:{acc_name}:{entry.get('sha', '')}")
+        elif entry.get("status") == "error":
+            await service.send(
+                f"⚠️ Ссылка на сессию «{acc_name}» не сработала: {entry.get('detail', 'без пояснений')}. "
+                f"Радар работает с прежней копией сессии. Проверь, что файл на Диске открыт по "
+                f"ссылке («Все, у кого есть ссылка») и это именно файл .session.",
+                key=f"session_url_error:{acc_name}")
+
+    # Авто-окна лимита (после ручного /boost из команд выше и до создания пересылки)
+    if args.once:
+        # Очередь старше суток устарела: объявление давно неактуально. Чистим здесь, а не только в
+        # пересылке аккаунта, — иначе очередь аккаунта, который не вошёл, висела бы вечно.
+        for acc in accounts:
+            ttl = float((acc.forward or {}).get("queue_ttl_hours", 24) or 0)
+            dropped = store.expire_queue(ttl, acc.name)
+            if dropped:
+                print(f"[i] [{acc.name}] очередь: убрано {dropped} устаревших позиций "
+                      f"(висели дольше {ttl:g} ч)", file=sys.stderr)
+        if accounts:        # старые записи без аккаунта тоже должны уходить
+            store.expire_queue(float((accounts[0].forward or {}).get("queue_ttl_hours", 24) or 0))
+        for acc_name in apply_limit_windows(store, accounts):
+            await service.send(f"🔓 Аккаунт «{acc_name}»: лимит пересылок обнулён автоматически по расписанию "
+                               f"— очередь разбирается дальше.", key=f"limit_window:{acc_name}", force=True)
+
     runners: list[tuple[AccountConfig, object, Monitor]] = []
+    failed_accounts: list[str] = []
+    transient_failed: list[str] = []
     for acc in accounts:
         acc_sources = buckets[acc.name]
         if not acc_sources:
@@ -2730,21 +4142,75 @@ async def async_main(args) -> None:
 
         client = make_client(acc.session, api_id, api_hash, delay=args.delay,
                              proxy=acc.proxy or args.proxy)
-        await connect_client(client, acc, args)
+        try:
+            try:
+                if args.once and not Path(f"{acc.session}.session").exists():
+                    # В облаке ввести телефон и код негде: без файла сессии Telethon завис бы на вопросе.
+                    # Нового аккаунта без файла это тоже касается: ниже ему подберут свободный запасной с Диска.
+                    CONNECT_FAILURES[acc.name] = ("SessionFileMissing",
+                                                  f"нет файла сессии {acc.session}.session (ни в R2, ни на Диске)")
+                    print(f"[!] Аккаунт «{acc.name}»: нет файла {acc.session}.session — ищу запасной, иначе пропускаю",
+                          file=sys.stderr)
+                    sys.exit(1)
+                await connect_client(client, acc, args)
+            except SystemExit:
+                # Рабочий аккаунт умер: в облаке пробуем поставить на его место запасной с Диска и войти снова
+                if args.once and not args.test_forward and CONNECT_FAILURES.get(acc.name, ("",))[0] in DEAD_SESSION_KINDS:
+                    await mark_spare_dead(store, service, acc.name, CONNECT_FAILURES[acc.name][0],
+                                          f"{acc.session}.session")
+                if not (args.once and not args.test_forward and not args.no_spare_sessions
+                        and CONNECT_FAILURES.get(acc.name, ("",))[0] in DEAD_SESSION_KINDS
+                        and await adopt_spare_session(store, service, acc, accounts, args, api_id, api_hash)):
+                    raise
+                client = make_client(acc.session, api_id, api_hash, delay=args.delay, proxy=acc.proxy or args.proxy)
+                CONNECT_FAILURES.pop(acc.name, None)
+                await connect_client(client, acc, args)
+        except SystemExit:
+            # Бот должен ВИДЕТЬ, что аккаунт не вошёл (/accounts, /status), даже если проход
+            # дальше упадёт: пишем состояние до любых решений ниже.
+            fail_kind, fail_text = CONNECT_FAILURES.get(acc.name, ("ConnectError", "не удалось войти"))
+            transient = fail_kind in TRANSIENT_LOGIN_KINDS
+            if not transient:
+                record_login(store, acc.name, False, fail_kind, fail_text)
+                record_account_chats(store, acc.name, acc_sources, no_login=True)
+            # В одном проходе (облако) один сломанный аккаунт не должен останавливать остальные:
+            # раньше из-за одной сессии second не читал и main. Живой режим и --test-forward — как раньше.
+            if not args.once or args.test_forward or len(accounts) < 2:
+                raise
+            if transient:
+                # Сбой на стороне Telegram: сессия цела, «вышел из аккаунта» не пишем и список чатов не портим
+                transient_failed.append(acc.name)
+            else:
+                failed_accounts.append(acc.name)
+            continue
         me = await client.get_me()
         prefix = f"[{acc.name}] " if multi else ""
         print(f"[+] {prefix}вошли как {display_name(me)} (id={me.id})", file=sys.stderr)
+        if not args.test_forward:
+            await apply_profile_name(client, store, service, acc, me, accounts, paced)
+        record_account_me(store, acc.name, me)
+        record_session_key(store, acc.name, session_file_info(f"{acc.session}.session"))
+        await watch_account_security(service, client, store, acc.name)
+        if store.bot_state_get(f"account:{acc.name}:transient_n"):
+            store.bot_state_set(f"account:{acc.name}:transient_n", "")
+        if record_login(store, acc.name, True):
+            await service.send(f"✅ Аккаунт «{acc.name}» снова вошёл в Telegram "
+                               f"({display_name(me)}, id {me.id}) — чтение его чатов возобновлено.",
+                               key=f"session_restored:{acc.name}", force=True)
 
         if args.test_forward:
             code = await test_forward(client, store, acc_sources, paced, args, defaults, account=acc)
             await client.disconnect()
             sys.exit(code)
 
-        forwarder = build_forwarder(client, acc, store, paced, args)
+        # у каждого аккаунта свой тормоз: Telegram считает лимиты на аккаунт, а общий тормоз
+        # заставлял второй аккаунт ждать паузы после вызовов первого (проход выходил вдвое длиннее)
+        acc_paced = paced.clone() if multi else paced
+        forwarder = build_forwarder(client, acc, store, acc_paced, args)
         if forwarder is not None and not await forwarder.prepare():
             forwarder = None
 
-        monitor = Monitor(client, store, acc_sources, notifier, paced,
+        monitor = Monitor(client, store, acc_sources, notifier, acc_paced,
                           explain=args.explain, skip_out=not args.include_own,
                           dedup_window=args.dedup_window, dedup_scope=args.dedup_scope,
                           max_age=args.max_age,
@@ -2755,11 +4221,57 @@ async def async_main(args) -> None:
                           account=acc.name, show_account=multi,
                           only_intents=tuple(x.strip() for x in (args.only_intent or "").split(",") if x.strip()),
                           only_directions=tuple(x.strip() for x in (args.only_direction or "").split(",") if x.strip()),
-                          deadline=deadline, flood_wait_limit=args.flood_wait_limit)
+                          deadline=deadline, flood_wait_limit=args.flood_wait_limit,
+                          drop_seekers=not args.keep_seekers, sender_dedup=not args.no_sender_dedup)
         runners.append((acc, client, monitor))
 
+    for name in transient_failed:
+        kind, why = CONNECT_FAILURES.get(name, ("ServerError", "Telegram не ответил"))
+        store.log_error(kind, f"аккаунт «{name}»: {why}"[:300], account=name)
+        count = int(store.bot_state_get(f"account:{name}:transient_n") or 0) + 1
+        store.bot_state_set(f"account:{name}:transient_n", str(count))
+        print(f"[!] «{name}»: Telegram не ответил при входе ({kind}), сессия цела — проход без него "
+              f"(подряд {count})", file=sys.stderr)
+        if count == TRANSIENT_ALERT_PASSES:
+            await service.send(f"⏳ Аккаунт «{name}» уже {count} прохода подряд не может войти: Telegram отвечает "
+                               f"ошибкой ({why[:120]}). Это сбой на стороне Telegram, сессия не слетела — чаты "
+                               f"этого аккаунта читаются позже сами. Если не пройдёт за пару часов, напиши.",
+                               key=f"login_transient:{name}", force=True)
+    if failed_accounts:
+        for name in failed_accounts:
+            kind, why = CONNECT_FAILURES.get(name, ("ConnectError", "не удалось войти"))
+            sess = next((a.session for a in accounts if a.name == name), name)
+            store.log_error(kind, f"аккаунт «{name}»: {why}"[:300], account=name)
+            drive = synced.get(name)
+            if drive and drive.get("status") in ("imported", "unchanged"):
+                same = (" ВНИМАНИЕ: ключ в файле на Диске — тот же, что уже отозван Telegram (или этот "
+                        "аккаунт ещё где-то запущен с той же сессией, например старый бот на Pyrogram): "
+                        "такой файл не поможет, нужен ключ от НОВОГО входа. "
+                        if drive.get("same_key") else " ")
+                how = (f"Сессия берётся с Google Диска (текущая версия {drive.get('sha', '?')}) и она не "
+                       f"подошла.{same}Что делать: 1) на своей машине start.bat --login-qr --session {sess}; "
+                       f"2) замени файл {sess}.session на Диске новой версией (ссылка не меняется); "
+                       f"3) через пару минут радар сам подхватит его — останавливать ничего не нужно.")
+            else:
+                how = (f"Что делать: 1) на своей машине start.bat --login-qr --session {sess}; 2) положи "
+                       f"{sess}.session на Google Диск и задай секрет SESSION_URL_{sess.upper()} со ссылкой "
+                       f"(радар заберёт файл сам) — либо загрузи его в R2 (sessions/{sess}.session) "
+                       f"при RADAR_ON=0, затем RADAR_ON=1 и GET /restart (см. DEPLOY.md).")
+            diagnosis = login_diagnosis(store, name, f"{sess}.session", kind)
+            await service.send(
+                f"⚠️ Аккаунт «{name}» вышел из Telegram / не вошёл: {why}\n"
+                f"Радар работает без него: " + (", ".join(a.name for a, _c, _m in runners) or "никто не вошёл") + ".\n"
+                f"{diagnosis}\n"
+                + (f"Запасной аккаунт: {SPARE_NOTES[name]}.\n" if SPARE_NOTES.get(name) else "")
+                + f"{how} Одну и ту же сессию нельзя держать одновременно на компьютере и в облаке.",
+                key=f"session_broken:{name}")
+        print(f"[!] Не вошли аккаунты: {', '.join(failed_accounts)} — проход идёт без них "
+              f"(причина и что делать — выше и в сообщении бота)", file=sys.stderr)
+
     if not runners:
-        sys.exit("Нет чатов для работы: проверь список источников и поле account в sources.yaml")
+        sys.exit("Нет чатов для работы: проверь список источников и поле account в sources.yaml"
+                 if not failed_accounts and not transient_failed else
+                 "Ни один аккаунт не вошёл в Telegram — читать нечем (см. причины выше)")
 
     if order_mode == "random" and len(sources) > 1:
         print(f"[i] порядок обхода случайный: начинаем с {sources[0].target} "
@@ -2782,28 +4294,64 @@ async def async_main(args) -> None:
         print(f"[i] порядок аккаунтов: первым идёт «{runners[0][0].name}» — в прошлый "
               f"проход последним был «{previous_last or 'никто'}»", file=sys.stderr)
 
-    # служебные сообщения — в TG_NOTIFY_CHAT (сводка прохода, падения). Находки идут
-    # отдельно: пересылкой аккаунта получателю из sources.yaml (forward.to).
-    service = ServiceNotify(store, mode=args.service_notify, every_hours=args.service_every)
-    if not service.enabled:
-        print(f"[i] служебные сообщения выключены: {service.why_disabled()}", file=sys.stderr)
     gap_before = store.heartbeat_age_minutes("pulse")      # сколько радар молчал до этого прохода
     pass_started = time.time()
 
     if args.once:
         try:
-            for acc, client, monitor in runners:
+            async def read_account(acc, client, monitor):
                 prefix = f"[{acc.name}] " if multi else ""
-                resolved = await resolve_targets(client, [s_.target for s_ in monitor.sources], paced,
-                                                 auto_join=args.auto_join)
+                chat_report: dict = {}
+                started = time.monotonic()
+                monitor.paced.slept = 0.0
+                # Подготовка (разбор чатов, вступления) не должна съедать весь проход: длинный FloodWait там
+                # превращается в «отложим», а не в сон на весь бюджет (у third так уходили все 5 минут, и чтение не начиналось).
+                normal_wait = monitor.paced.max_wait
+
+                def _setup_wait():
+                    base = normal_wait() if callable(normal_wait) else normal_wait
+                    return SETUP_FLOOD_CAP if base is None else min(base, SETUP_FLOOD_CAP)
+                monitor.paced.max_wait = _setup_wait
+                try:
+                    resolved = await resolve_targets(client, [s_.target for s_ in monitor.sources], monitor.paced,
+                                                     auto_join=args.auto_join, report=chat_report,
+                                                     memory=store, account=acc.name,
+                                                     time_budget=min(PREP_BUDGET_SECONDS, monitor.time_left() * 0.45))
+                finally:
+                    monitor.paced.max_wait = normal_wait
+                newly_protected = record_account_chats(store, acc.name, monitor.sources, resolved, chat_report)
+                join_failures = take_join_failures(acc.name)
+                await announce_joins(service, acc.name, monitor.sources, resolved, chat_report, join_failures)
                 monitor.entities = resolved
                 monitor.meta = {s_.target: s_ for s_ in monitor.sources if s_.target in resolved}
                 if multi:
                     print(f"[i] {prefix}чатов разрешено: {len(resolved)} из {len(monitor.sources)}",
                           file=sys.stderr)
-            for acc, client, monitor in runners:
+                setup_s = time.monotonic() - started
                 await monitor.flush_deferred()        # сначала отдаём то, что не влезло в лимит раньше
+                read_started = time.monotonic()
                 await monitor.catch_up(list(monitor.meta.values()))
+                monitor.flush_stats()
+                timing = {"setup_s": round(setup_s), "read_s": round(time.monotonic() - read_started),
+                          "slept_s": round(getattr(monitor.paced, "slept", 0.0)),
+                          "flood_label": str(getattr(monitor.paced, "flood_label", "") or "")[:60]}
+                record_read_health(store, acc.name, monitor, timing)
+                await check_reading_stalled(service, store, acc.name)
+                # Служебное — только после чтения и пока есть время: снимки неудачных вступлений и список подписок
+                # раньше шли до чтения и могли съесть проход; сделанное не теряется, недоделанное — в следующий раз.
+                if monitor.time_left() > HOUSEKEEPING_MIN_LEFT:
+                    await announce_join_failures(service, client, monitor.paced, acc.name, monitor.sources, join_failures)
+                    await announce_protected(service, acc.name, newly_protected)
+                if monitor.time_left() > HOUSEKEEPING_MIN_LEFT:
+                    await scan_protected_dialogs(client, store, acc.name, monitor.paced)
+
+            # аккаунты читают СВОИ чаты одновременно: у каждого свой тормоз и свои лимиты, а общий
+            # бюджет прохода один — последовательно второй аккаунт не успевал дочитать (14 чатов)
+            outcomes = await asyncio.gather(*(read_account(a, c, m) for a, c, m in runners),
+                                            return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
             run_read = sum(int(getattr(monitor, "counter", {}).get("scanned", 0) or 0)
                            for _a, _c, monitor in runners)
             for acc, client, monitor in runners:
@@ -2855,7 +4403,9 @@ async def async_main(args) -> None:
             seen_before=seen_before,
             errors=store.errors_count(since_hours=24.0), db_total=store.stats(),
             gap_minutes=gap_before, expected_minutes=args.service_gap,
-            leftover=[t for _a, _c, m in runners for t in getattr(m, "catchup_left", [])])
+            leftover=[t for _a, _c, m in runners for t in getattr(m, "catchup_left", [])],
+            leftover_by=[(a2.name, len(getattr(m, "catchup_left", []) or []), len(getattr(m, "sources", []) or []))
+                         for a2, _c2, m in runners])
         await service.send(text, key="summary", force=bool(found or forwarded or not read))
 
     # длительность прохода пригодится для /cost: стоимость считаем от фактического расхода
@@ -2863,22 +4413,16 @@ async def async_main(args) -> None:
 
     # метка сборки: по ней видно, какой код реально работает в облаке (см. DEPLOY.md)
     print(f"[i] код: monitor.py {build_marker()}", file=sys.stderr)
+    try:
+        import release as release_module
+        print(f"[i] {release_module.short_line()}", file=sys.stderr)
+    except Exception:                                             # noqa: BLE001
+        pass
 
-    # команды из Telegram: /status, /cost, /last, /sources… разбираем в конце прохода
-    if getattr(args, "once", False) and tg_commands_enabled(args):
-        try:
-            answered = await answer_pending_commands(store, accounts,
-                                                     stats_file=args.stats_file)
-            if answered:
-                print(f"[i] ответили на команд из Telegram: {answered}", file=sys.stderr)
-        except Exception as exc:                                  # не роняем проход из-за бота
-            print(f"[!] команды из Telegram не обработаны: {type(exc).__name__}: {exc}",
-                  file=sys.stderr)
-            store.log_error("TgCommands", f"{type(exc).__name__}: {exc}"[:300])
-    elif getattr(args, "once", False):
-        # молчание выглядит как поломка: пишем причину, а не просто ничего
-        print(f"[i] команды из Telegram выключены: {tg_commands_reason(args)}",
-              file=sys.stderr)
+    # команды из Telegram: /status, /cost, /last, /sources… ещё раз в конце прохода (то, что
+    # пришло, пока он шёл); основной разбор — в начале, см. ниже
+    await handle_tg_commands(args, store, accounts, label="в конце прохода",
+                             buckets=buckets, sources=sources)
 
     # файл статистики: откуда и сколько сообщений идёт
     if args.stats_file:
@@ -3088,14 +4632,20 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--notify-file", default="hits.log")
     ap.add_argument("--explain", action="store_true", help="показывать, какие правила сработали")
     ap.add_argument("--include-own", action="store_true", help="не пропускать свои сообщения")
-    ap.add_argument("--dedup-window", type=float, default=24.0,
+    ap.add_argument("--dedup-window", type=float, default=72.0,
                     help="окно (часы), в котором одинаковые тексты считаются дублем; 0 — выключить")
+    ap.add_argument("--keep-seekers", action="store_true",
+                    help="не отсеивать тех, кто ищет место/машину для себя («ищу одно место 14.10»)")
+    ap.add_argument("--no-sender-dedup", action="store_true",
+                    help="не считать дублем почти такой же текст того же автора по тому же направлению")
     ap.add_argument("--dedup-scope", choices=["global", "chat"], default="global",
                     help="global — дубли ловятся между чатами (по умолчанию), chat — только внутри одного")
     ap.add_argument("--category", help="категории: parcel (посылки/передачи), mixed (посылки+попутчики), ride (только люди)")
     ap.add_argument("--only-intent", help="показывать только: offer,request (через запятую)")
     ap.add_argument("--only-direction", help="показывать только направления: BY->PL,PL->BY,?->PL (через запятую)")
     ap.add_argument("--delay", type=float, default=2.0, help="пауза между вызовами API, сек")
+    ap.add_argument("--no-spare-sessions", action="store_true",
+                    help="не подбирать запасной аккаунт с Диска, когда рабочий вышел")
     ap.add_argument("--auto-join", action="store_true",
                     help="автоматически вступать в чаты по ссылкам-приглашениям (t.me/+...)")
     ap.add_argument("--proxy", help="socks5://user:pass@host:port")
