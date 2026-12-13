@@ -1,0 +1,103 @@
+# Гипотетические чаты
+
+Чаты, которые пользователь прислал, но **решил не добавлять в `sources.yaml`**: почти везде нужно решать капчу
+или есть бан за вход/сообщение (21.11.2026, список «страны + Ковчег», 55 ссылок).
+Это не архив (радар их не читал) и не кандидаты на удаление. Они не читаются и в `ACCOUNTS.md` не попадают.
+Добавлять — только после явной команды пользователя («добавь из гипотетических»).
+
+Если пришлют ссылку из этого списка, не добавлять молча: напомнить, что она здесь и почему отложена.
+
+| Чат | Ссылка | Тип |
+|---|---|---|
+| Армения | https://t.me/+FeMnGLBndadkZGNi | приватный |
+| Австралия и Новая Зеландия | https://t.me/+ZNvnB3K0icZjNGE0 | приватный |
+| Австрия | https://t.me/+NCmyR530gz8zMDg0 | приватный |
+| Азербайджан | https://t.me/+seBnKQQSB4MxOGU0 | приватный |
+| Аргентина | https://t.me/+rK0AX4dgJls1ZDEy | приватный |
+| Балканы | https://t.me/+7mshUv7ZSgFkYmFk | приватный |
+| Бенилюкс | https://t.me/+_DeogrfMFTwxNjQ0 | приватный |
+| Болгария | https://t.me/+fTtxx12OcEA5N2U6 | приватный |
+| Бразилия | https://t.me/+gYP_8T8bNxtmNGJk | приватный |
+| Великобритания | https://t.me/+3QQJMg6ibhdiNDNk | приватный |
+| Венгрия | https://t.me/+_wdXf1dvWh0yNzY0 | приватный |
+| Германия | https://t.me/+H2DEJTwsDVRjMGFk | приватный |
+| Греция | https://t.me/+wNMznXOsxt41MjBk | приватный |
+| Грузия | https://t.me/+mJZ_nGbDpdQ3ZmE0 | приватный |
+| Дания | https://t.me/KovchegDenmark | публичный |
+| Евросоюз | https://t.me/+UOzZhmsFXDE4Mzky | приватный |
+| Израиль | https://t.me/+GBhP31SItwUwYzQ6 | приватный |
+| Испания | https://t.me/Spain_kovcheg | публичный |
+| Италия | https://t.me/+Qdk28Yb-pslkYTAy | приватный |
+| Канада | https://t.me/ark_canada | публичный |
+| Казахстан | https://t.me/+jJoQliPS7lo1ZjMy | приватный |
+| Кипр | https://t.me/+FK7T9MVbL70xY2Fk | приватный |
+| Китай | https://t.me/+abkfvRLxh5s3NThk | приватный |
+| Кыргызстан | https://t.me/+zJfsVK0rAO1mOTli | приватный |
+| Латвия | https://t.me/+g11Qyx6hRksyNmFk | приватный |
+| Латинская Америка | https://t.me/+Ul53T9hnDpIzZDc0 | приватный |
+| Литва | https://t.me/+r7hxHPiex5M1Nzdk | приватный |
+| Мексика | https://t.me/+bmYPnDhp8npkNzc0 | приватный |
+| Молдова | https://t.me/+D3E81c8tWhc3OThk | приватный |
+| Монголия | https://t.me/+89erhgA-aEY1Zjk8 | приватный |
+| Норвегия | https://t.me/kovchegNorway | публичный |
+| ОАЭ | https://t.me/+7HF1l-W9rKY0ODYy | приватный |
+| Переезд с животными | https://t.me/ark_pets | публичный |
+| Польша | https://t.me/+PbbqLNuWGMxkOGQ0 | приватный |
+| Португалия | https://t.me/+I8XJBtwqdoVjMGEy | приватный |
+| Румыния | https://t.me/+3uWRHXZnjn9kNjE8 | приватный |
+| Сербия | https://t.me/+ExC103Kk2oc5YjM0 | приватный |
+| Словакия | https://t.me/+9qa8TrzgVMplY2Yy | приватный |
+| Словения | https://t.me/+euzmX67Horg0ZDU0 | приватный |
+| США | https://t.me/+_2N2e_NkQbliOTQ8 | приватный |
+| Таджикистан | https://t.me/+YJyAT6f9DDkyY2Qy | приватный |
+| Турция | https://t.me/+KUfjlPfB0TBkNzEy | приватный |
+| Анталья | https://t.me/+P56dle2CuEEzMTdk | приватный |
+| Стамбул | https://t.me/+1LhuEbwO-qc1MDY0 | приватный |
+| Узбекистан | https://t.me/+7wK1AM8EmjxmN2Ji | приватный |
+| Финляндия | https://t.me/+1IobfOmUqcdmY2Vk | приватный |
+| Франция | https://t.me/+K-W5KaU2nHg5YWVk | приватный |
+| Хорватия | https://t.me/+aYzLVBq0wFVhNmIy | приватный |
+| Центральная Азия | https://t.me/+uqDpUhna8Ms5NmE0 | приватный |
+| Черногория | https://t.me/+FfOde5UGHNM5Mjlk | приватный |
+| Чехия | https://t.me/+LxvlemPYxQI1ODY6 | приватный |
+| Швейцария | https://t.me/+19KB4blpuaJmOTVi | приватный |
+| Швеция | https://t.me/+xUWpjqvG3oY0MWM0 | приватный |
+| Эстония | https://t.me/+eLE8tnv0AMkxMjA0 | приватный |
+| Юго-восточная Азия | https://t.me/+hfm_1Ec4rj1kMjRk | приватный |
+
+---
+
+## Список 2 (24.11.2026): остальные чаты по темам — НЕ добавлены
+Пользователь прислал 1053 хэндлов. 197 из них (попутчики/попутки, передача посылок, граница, межстрановые трансферы) добавлены в `sources.yaml`; ещё 10 уже были в конфиге. Остальные 846 — ниже по темам; ждут решения, какие группы добавлять. Хэндлы без `@` (ссылка `https://t.me/<хэндл>`).
+
+**30.11.2026:** из этого списка добавлено 127 чатов популярных направлений (теперь они в `sources.yaml`, блок «Добавлено 30.11.2026»); ниже остаток.
+
+**07.12.2026:** ещё 121 чатов добавлено в `sources.yaml` (блок «Добавлено 07.12.2026»: трансферы, «выезд в…», дорожные чаты, направления); ниже остаток.
+
+### Знакомства и общение (42)
+
+balii_dating, boltalkasevas, boltalkathailand, BoltalkaVeloturizmSevastopol, ciao_belgrad_excursion_boltalka, DatingBulgaria, dubai_gathering, egyptznakomstva, fukuok_dat, GeorgiaDating, goa_datiing, hunchun_boltalka, hurgada_dat, love_vietnam, meeet_cuba, meeet_seychelles, meetme_in_antalya, meetme_in_istanbul, Montenegro_znakomstva, MotoDating, nashchatal, nashfriendsal, nashi_ludi, nashreik, niachang_dat, PhanganFriends, stambul_dating, taylande_vstrechil, VolgogradZnakomstvaVstrechi, vrn_friends, znakomstva_austria, znakomstva_bolgar, znakomstva_chehia, znakomstva_kh1, znakomstva_kiprus, znakomstva_mexico, znakomstva_poland, znakomstva_shri_lanka, znakomstva_vietnam, znakomstvazs5, znakomstvo_bg, znayomstvakrakiw
+
+### Релокация, визы, выезд (67)
+
+chatvizarun, ChernogoriyaVisarun, cnfaqchat, denizli_pereezd_chat, evacuat_Kherson_Nikolaev_Odessa, Exit_from_UKR, expat_gruzia_chat, expatturkey22, finland_relocanti, france_visa_chat, germany_visas, helpblacksea, japan_visas, KGReloc, kyrgyzstan_relocation, malta_expats, mexica_expats, mexico_relocate, pereezdaktau, pereezdfethie, pereezdindia, pomogi_arzamas, pomogi_nn, relocate_spain_chat, relocatebhchat, relocated_thailand, relocation_Bishkek_chat, relocation_cis_argentina, relocation_cis_armenia, relocation_cis_belarus, relocation_cis_canada, relocation_cis_france, relocation_cis_georgia, relocation_cis_germany, relocation_cis_indonesia, relocation_cis_israel, relocation_cis_italy, relocation_cis_kyrgyzstan, relocation_cis_mexico, relocation_cis_montenegro, relocation_cis_portugal, relocation_cis_serbia, relocation_cis_south_korea, relocation_cis_spain, relocation_cis_switzerland, relocation_cis_thailand, relocation_cis_usa, relocation_kst, relocation_to_kg, relocationaz, Relocationbishkek1, relocationphu, relocationshymkent, serbia_relocation_vnzh, serbiarelocation, UkraineWelcometoOlomouc, ukrainians_in_hungary_chat, velikobritania_relocanti, visa_austria, visa_malaysia, Visa_Sri, visaindia_chat, visarun_serbja, VizaranMontenegro, vizauaviktor, VzaimopomoshUsinsk, webinar_antarctica
+
+### Такси, ДПС, авто, мото, вело, спорт, горы (110)
+
+Arenda_6, Arenda_Chatik, arenda_erevan_chat, auto_help_Iglino_DPS, avtovologda35_chat, avtoxak42p, boristaxi, chat53cycling, CHAT_SamoKatchiki_GornoAltay, chatvsetaxikir, Datskiyvelo, divingPhilippines, dps3_4, dps56, dps_tlt, Dps_Tyumen_72, dpschatvlg, dpsMGN774, dpsserpukhov, enduro40klg, enduro_kislovodsk_chat, enduroyaransk, erataxi, evakuator74mgn, fishing_on_the_Kola51, gesh2035, gesh_chat, go_vgory, goanskie_istorii, great_ride_chat, hikes_magadan_chat, hikka_lankaplanet, HondaVFRclub, Kaluga_taxii, kayak_khv, kayak_lt, kutaisi_hike_chat, MARSGO63, mdps_oskol, mhdkosice, miniven700, minivenBG, moped240, moshenniki_poputchiki, Moto4atSochi, moto_nhatrang, motobrat702, motochat_zhitomir, motochatnew, motomaxspb, motoparanew, motovyazniki69, Murmansk_taxi, Novorossiysk_taxi, PokatuhiNaVelo, pokatushki_turkey, pokatushki_velo_roliki, poputchiki_tury_aviabilety, poputchiki_wb_aleksin, RentCarNomad, rollermsc, russkie_v_almaty, russkievnepale, russkievpattaye, sailingmarmaris, Samara_taxii, sheregesh66, sheregesh_freeride, sheregesh_instructor_chat, sheregesh_public, sheregesh_uslugi_chat, sheregeshc, sheregeshresort, sheregeshtrip, sheregeshturim, Shri_Lanka_bike, Shri_Lanka_Hikkaduwa, sirius_rollers, ski_companion, skiboardBIKE, snowriders, Stavropol_taxi_chat, swissbikers, taxi_vink, taxiKhvalynsk, taxiLezhnevo, taxiPonyri, taxistytula, traki47km, transfervsheregesh, trassa156, TravelokaSingaporeOfficial, turkeysnow, uralposter, uzao_velo, Velo7ya_Lublino, velo_karlovy_vary, VELO_pokatushki_KAZAN, veloBataysk, velopokatushki1, velopokatushki_msk, velopokatushkimos, veloputeshestvia, velovoronez_chat, vodnomotornikKrskr, wehikechat, wild_hiking_cascais, yacht_chat, yachting_sailing_global_chat, YanaulTaxi
+
+### Экскурсии, туризм, путеводители (118)
+
+Afghanistan_BigTravelChat, ajman_travel, aktauguide_chat, algatrip_portugal_chat, Algeria_BigTravelChat, Australia_BigTravelChat, Bahrain_BigTravelChat, bahrainfuntours, Barcelona_Tour, Batumi_Travel_Channel, batumipropertyandtourism, best_ru_tours_in_Armenia, BigTravelChat_Brazil, Botsvana_BigTravelChat, burgas_varna_travel, BurkinaFaso_BigTravelChat, BW_vietnam_tours, Cambodia_BigTravelChat, chat_siberia_travel, chatfornomads, chattripandme, chinatourlab_chat, creditcardtour, Croatia_BigTravelChat, Denmark_BigTravelChat, dubaitravelforeverask, egypttravelforeverask, Ekskursii_Egipet, ekskursii_v_hurghade, EkskursiiFethiye48, ekskursiikrakowchat, esp_turismo, Excursions_Egypt, Gambiya_BigTravelChat, gid_po_gruzii, goatickk, going_to_tunisia, golangkawichat, gomuine, GoShoria, Goto_Antalya, guide_uk, GuideColombia, Iceland_BigTravelChat, indiatravelforeverask, indiaVoyages, Iordaniyaekskursiya, Japan_BigTravelChat, Jordan_BigTravelChat, Kobuletitours, korenovsktravelling, letsGoToCanadaTogether, Malaysia_BigTravelChat, Maldives_BigTravelChat, mmnt_travel_chat, moctravel, Mongolia_BigTravelChat, Mongolia_GoTravel, mongolia_tour_chat, myaviaportalchat3, navigator_tur, navigatorviet, next_flight_chat, Okinawa_guide, Paraguay_BigTravelChat, Philippinestourism, philippinestravelforeverask, private_travel_vietnam, puteshestvia_travel, puteshestviyaNaTrang, raduga_tour_vietnam, Romania_BigTravelChat, russvoyage, safari_zanzibari_chat, samarkand786travel, sevencountries, Seychelles_BigTravelChat, sharmstartravel, Shri_Lanka_Ekskursii, Singapur_BigTravelChat, singapurtravelforeverask, Slovenia_BigTravelChat, SloveniaRoadTripsChat, South_Korea_GoTour, SouthSudan_BigTravelChat, Sweden_BigTravelChat, Switzerland_BigTravelChat, thailandtravelask, tour5az, tourism_north_ossetia, tourizmkg, Travel_to_Samarkand, travelchatturkey, travelcompanion2, TravelCompanion_India, travelers4at, Traveling_comfort, travelingabh, TrideHotel, tunis_tour, tunis_travel, turagenty_chat, turclubsrb, turismblya1, turist_hcm, Turkeytouristo, tury_dlya_svoikh_Egypt, USAtourismRu, usatravelforeverask, usatripamerica, VelikiputTour, vietnamtravelforeverask, vokrugsveta24, voyage_noyabrsk_chat, vpoxodKlubDruzeiKuopio, we_goto_crimea, Wonders_Travel_and_Tourism, zoloo_tour
+
+### Чаты стран, городов и курортов (256)
+
+abkhazia4at, agov2, albania4at, alfiYa87c, almatycamping, ams_eupatoria, anapa7770, arambol_mordjim_paliem_mandrem, arbhjkffs54axcc, argentina_chat_kg, argentina_relokaciia, argentina_russians, argentinafriend, arglem, armenia4at, Armenia_turizm, arnikaaktash, ata_rlct, AthensThessalonikiGreece, australiarus, austria4at, austriachat, backfromusa, bahamas4at4at, bahrain4at, bali4at, BarcelonaGid, BarselonaKrugDruzeyi, bayarealife, bereg_all_roads, bicyclesausageschat, bla_bla_yan, bolgaria_pohodi, BosanskeLjepote, bulgaria4at, bzp_zlatoust, calgarynewcomer, cancun_live, Chat_Keniya, chat_kolumbia, chat_Varadero, Chat_Zanzibar, chatAverina, Chatnicgxr, chatsohi, chatvanadzor, chernigove, chernogoriya_chatik, chicagouber, communicationmexico, ConnectCity, Costa_Rica_ru, cuba4at, Cuba_ok, cuba_varadero, Cubah, cyprus4at, daliantur, darimpar, ded_moroz_turkey_didim_bodrum, dhigurah_chat1, digitalnomadslovenia, Divnogorsk_Krasnoyarsk, do_brasil, Dosug_Brazil_For_You, dronesberg_namibia, drzblch, edemvecuador_chat, edu_most, egypt4at, Ekaterinburg_www, ekb_ordzho, Ethiopia_chatRu, exaiby, FERIDHOOCHAT, fethiye2025, filippinyi, france4at, france_top, franseliberte, freedomcubachat, FreeShippingUSA, gavanacuba, GeorgiaDonetsk, germany4at, GGfkkhh, greatbritain4at, gruziyaturizm, GuadalajaraVallarta, Guraidhoochat, habana_rus, httSHUMAHER, hungary4at, ibragim3839, ida_Za_mnoy, idakvam_kitai, india4at, india_russia_r, INDIYA_MED_TURIZM, informburo33, iran_ziba_2022, ireland4at, italy4at, izmirliving2022, japan4at, jordan4at, jordanchat2025, Kambodzha0, karlovyvarykurort, KDM_PRM, kenia4at4at, koidula777, kolasby_ps, korolevm2, krasnogorskm2, kuba_blau_varadero, kuba_chat_ru, kurtur1, langkawichat, lascovo, LuxReisenKasa, malaysia_kuala_lumpur, maldivi4at, MalikOrel57, marmaris2025, maroccochat, mayami_ufa, medelin_co, melovoechertkovo, mexico4at, Mexico_Chat_Go, mexicochat, mexicomia, mo_Simferopol, modelingVKitae, montenegro4at, moroccoclove, move_luck_chat, MyDominicana, namibiachat, novosibovod, nudik999divnomorskoe, nvbufa, oae4at, olordui, Omsk_ads, openiranchat, orsk567oren, orskufa156, ostrogozsk36, panama_russia, panamawithliliya17, pegas_vnz, pegasostfova28, philippines4at, powrjf, prodazha_ak, progulka_sysert_chat, pugachevscenoi, revda_ekb, RFauMaroc, RFNOR, Rio_de_Janeiro_Brazil_For_You, roma_turizm_chat, rucolombia, rudnyavseti, ruparaguay, ruso_ecuador, RusPhilippines, russstli, russticochat, san_francisco_ru_chat, san_ysidro, Sao_Paulo_Brazil_For_You, saudaravi, serbiya_relokaciya, Setifalger, sevtr92, sevzna, Seychelles365, Seychelles_chat, Seychelles_ru, seychelles_russia_r, seychellesgid, shakhtiGo, sharya_nizhnijnovgorod, shegeresh, shkolnoe_poehali, shtabtatary1, siemreaplife, silavetrayaroslavl, slovenia4at4at, spain4at, strituxa_team_186, sudzhane, Surgut_Tyumen, switzerland_rf_covid19_chat, taksikazani, tanzania_russia, thailand4at, The_Bahamas, theatre_tbilisi, thoddoomaldives, thulusdhoo_maldives, tibetnepal, tijuana_go, tijuanarooms, tiptop67, tob_mos_24, todaygroupbiz, tolyavod, Toronto12355, tramp_kipr, tumen_petro, tunis4at, turizm_izrail, turkey4at, turukr, tusamontenegro, TUVAABAKANKRASNOIARSK, UfaKaltas, uklifenow, UkrkidsMadrid, Usa_Mexicoo, USAchatchat, varadero3, varadero_chat24, Varadero_Russia, varaderocuba1, velikobritania_fermy, velikobritaniarus, venesuela_chat, venezuela4at, venezuela_margarita_chat, Venezuelaruss, vhu86gg, vietnam4at, visitnapolichat, vivimosaqui, vkmiami, vladikscum, VladimirIvanovoo, vmestevitalii, volgogradm2, VoronezhOBL, VPO_DNIPRO_chat, vvolokolamsk, vzlapro, wishgo_vladivostok_russia, xyvocnieivkt, yahta_Nakhodka_chat, ykrpollove, your_everest_chat, zanzibar_chat, zanzibar_tanzania, Zehzwucchk
+
+### Приватные ссылки-приглашения без названия (4)
+
+Тема неизвестна; ссылка `https://t.me/+<хэш>`: im7xcfM932hiNWMy, MKl3pkgnTWA3ZjIy, JfqQMuqUTj9iYWFi, eu9QUeNLbpAwZTBi
+
+### Не разобрано (1)
+
+`httpsViktorAgni_help` — похоже на склеенную ссылку (`https://t.me/ViktorAgni_help`?); нужен точный хэндл.

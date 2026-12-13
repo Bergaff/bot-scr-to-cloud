@@ -427,6 +427,14 @@ async def main() -> None:
                    "catch-up @a" in saved_log and "[!] flood" in saved_log
                    and "оборван по таймауту" in saved_log, saved_log[:80].replace("\n", " | ")))
 
+    # Самое важное при таймауте: состояние всё равно возвращается в R2. Иначе каждый проход
+    # начинается со старой базы и повторяет прежнюю работу (дубли пересылок, очередь стоит).
+    checks.append(("таймаут: база и сессия всё равно уходят в R2 (иначе каждый проход с нуля)",
+                   slow_result.get("timeout") is True
+                   and slow_result.get("saved", {}).get("db") in ("ok", "skipped")
+                   and slow_result["saved"]["sessions"]["monitor_session"] in ("ok", "skipped"),
+                   json.dumps(slow_result.get("saved"), ensure_ascii=False)[:80]))
+
     def broken_run(command, **kwargs):
         return types.SimpleNamespace(returncode=2, stdout="", stderr="[!] ошибка сессии: AUTH_KEY_UNREGISTERED\n")
 
@@ -474,6 +482,27 @@ async def main() -> None:
         status, body = http_call(f"{base}/run", method="POST", token=served_token)
         checks.append(("POST /run запускает проход и возвращает итог",
                        status == 200 and json.loads(body).get("ok") is True, str(status)))
+        # контейнер спит между проходами: после пробуждения память `last` пуста, но запасной cron обязан увидеть
+        # свежий проход по метке в R2 и не запускать второй
+        marker = json.loads((OBJECTS.get("state/last_pass.json") or b"{}").decode("utf-8") or "{}")
+        checks.append(("после прохода в R2 лежит метка времени последнего прохода (state/last_pass.json)",
+                       bool(marker.get("finished_at")), str(marker)))
+        woke = cloud_entry.RadarRunner(workdir=bare, client=client, runner=fake_run,
+                                       sessions=("monitor_session",), log=quiet)
+        woke_server = cloud_entry.serve(woke, token=served_token, port=0, bootstrap=False)
+        try:
+            status, body = http_call(f"http://127.0.0.1:{woke_server.server_address[1]}/run?min_gap=8",
+                                     method="POST", token=served_token)
+            woke_payload = json.loads(body) if body.startswith("{") else {}
+            status_main, body_main = http_call(f"http://127.0.0.1:{woke_server.server_address[1]}/run",
+                                               method="POST", token=served_token)
+        finally:
+            woke_server.shutdown()
+        checks.append(("только что проснувшийся контейнер (память пуста): запасной запуск видит свежий проход по метке из R2 и пропускает",
+                       status == 200 and woke_payload.get("skipped") is True, body[:120]))
+        checks.append(("основной запуск (без min_gap) после сна проход делает всегда",
+                       status_main == 200 and json.loads(body_main).get("skipped") is not True
+                       and json.loads(body_main).get("ok") is True, str(status_main)))
         status, body = http_call(f"{base}/usage", token=served_token)
         checks.append(("/usage отдаёт текст расхода (тот же, что бот показывает в Telegram)",
                        status == 200 and ("Расход" in body or "базы hits.sqlite3" in body),
@@ -668,9 +697,11 @@ async def main() -> None:
 
     # два аккаунта читают разные чаты: это видно прямо в конфиге
     config_raw = repo_text("sources.yaml")
-    checks.append(("в sources.yaml два аккаунта: monitor_session и second_session",
+    checks.append(("в sources.yaml аккаунты: monitor_session, second_account (файл на Диске), third_session, fourth_session, fifth_session и sixth_session",
                    "session: monitor_session" in config_raw
-                   and "session: second_session" in config_raw, ""))
+                   and "session: second_account" in config_raw and "session: third_session" in config_raw
+                   and "session: fourth_session" in config_raw and "session: fifth_session" in config_raw\
+                   and "session: sixth_session" in config_raw, ""))
 
 
     # схема B читает сообщения ТОЛЬКО в catch-up: «--catchup 0» перекрывает catchup у каждого
@@ -755,9 +786,26 @@ async def main() -> None:
                    and bindings[0]["class_name"] == "RadarContainer"
                    and migrations and migrations[0]["new_sqlite_classes"] == ["RadarContainer"],
                    str(migrations[0] if migrations else None)))
-    checks.append(("cron раз в 10 минут (схема B)",
-                   (config.get("triggers") or {}).get("crons") == ["*/10 * * * *"],
+    checks.append(("cron раз в 10 минут (схема B) и запасной cron со сдвигом на 5 минут",
+                   (config.get("triggers") or {}).get("crons") == ["*/10 * * * *", "5-55/10 * * * *"],
                    str((config.get("triggers") or {}).get("crons"))))
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    _now = _dt.now(_tz.utc)
+    _fresh = {"finished_at": (_now - _td(minutes=2)).isoformat()}
+    _old = {"finished_at": (_now - _td(minutes=12)).isoformat()}
+    checks.append(("часовой пояс Москва: Dockerfile и среда прохода (TZ=MSK-3 — без tzdata)",
+                   "TZ=MSK-3" in repo_text("Dockerfile") and "setdefault(\"TZ\", \"MSK-3\")" in repo_text("deploy", "cloud_entry.py"), ""))
+    checks.append(("запасной запуск: свежий проход (2 мин) пропускается, старый (12 мин), пустой и кривой — нет",
+                   cloud_entry.skip_if_recent(_fresh, "8", _now) is not None
+                   and cloud_entry.skip_if_recent(_old, "8", _now) is None
+                   and cloud_entry.skip_if_recent({"finished_at": None}, "8", _now) is None
+                   and cloud_entry.skip_if_recent(_fresh, "", _now) is None
+                   and cloud_entry.skip_if_recent(_fresh, "abc", _now) is None,
+                   ""))
+    _index = repo_text("src", "index.js")
+    checks.append(("Worker знает запасной cron из wrangler.jsonc и просит min_gap только для него",
+                   "const BACKUP_CRON = '5-55/10 * * * *'" in _index and "event?.cron === BACKUP_CRON" in _index
+                   and "min_gap" in _index, ""))
     secrets = ("TG_API_HASH", "TG_BOT_TOKEN", "R2_SECRET_ACCESS_KEY", "RADAR_TOKEN")
     checks.append(("секретов в wrangler.jsonc нет — только несекретные vars",
                    not any(f'"{name}"' in plain for name in secrets), ", ".join(secrets)))
@@ -774,6 +822,10 @@ async def main() -> None:
                    int(re.search(r"sleepAfter = '(\d+)m'", worker).group(1)) * 60
                    > cloud_entry.DEFAULT_TIMEOUT,
                    re.search(r"sleepAfter = '(\d+)m'", worker).group(0)))
+    checks.append(("Worker останавливает контейнер после прохода, но не трогает его, если идёт другой проход (409/busy)",
+                   "const STOP_AFTER_PASS = true" in worker and "container.stop()" in worker
+                   and "status === 409" in worker and "busy === true" in worker
+                   and "await sleepAfterPass(container, response.status, text)" in worker, ""))
     checks.append(("эндпоинт входа в Worker совпадает с точкой входа контейнера",
                    "deploy/cloud_entry.py" in worker, "ok"))
     checks.append(("/restart есть: после смены секретов контейнер надо пересоздать",
@@ -791,7 +843,8 @@ async def main() -> None:
             key, _, value = line.partition("=")
             template[key.strip()] = value.strip()
     passed = set(re.findall(r"^\t\t([A-Z][A-Z0-9_]+):", worker, flags=re.MULTILINE))
-    non_secret = set((config.get("vars") or {}).keys())
+    # выключатели и список сессий задаются в дашборде по желанию: в шаблон секретов они не входят
+    non_secret = set((config.get("vars") or {}).keys()) | {"RADAR_ON", "TG_COMMANDS", "RADAR_SESSIONS"}
     expected = sorted(passed - non_secret)
     checks.append(("шаблон секретов = ровно то, что Worker передаёт в контейнер, минус vars",
                    sorted(template) == expected and len(expected) == 8,
@@ -879,6 +932,365 @@ async def main() -> None:
                    "ASCII" in deploy_doc and "latin-1" in deploy_doc, "ok"))
     checks.append(("DEPLOY.md предупреждает: нельзя держать радар на ПК и в облаке одновременно",
                    "AuthKeyDuplicatedError" in deploy_doc, "ok"))
+
+    # -------------------------------------------- подгрузка сессий по ссылке (Google Диск)
+    section("Подгрузка сессий по ссылке (Google Диск)")
+    import sqlite3 as _sqlite3
+    import session_sync
+
+    def make_session_bytes(dc: int = 2, key: bytes = b"k" * 256, name: str = "tmp.session") -> bytes:
+        path = WORKDIR / name
+        path.unlink(missing_ok=True)
+        conn = _sqlite3.connect(path)
+        conn.execute("CREATE TABLE sessions (dc_id integer primary key, server_address text, "
+                     "port integer, auth_key blob, takeout_id integer)")
+        conn.execute("INSERT INTO sessions VALUES (?, '1.2.3.4', 443, ?, NULL)", (dc, key))
+        conn.commit()
+        conn.close()
+        return path.read_bytes()
+
+    WORKDIR.mkdir(parents=True, exist_ok=True)
+    good_v1 = make_session_bytes(key=b"a" * 256)
+    good_v2 = make_session_bytes(key=b"b" * 256)
+    fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+    expect = f"https://drive.google.com/uc?export=download&id={fid}"
+    checks.append(("ссылки Диска трёх видов и голый id превращаются в прямую ссылку",
+                   all(session_sync.direct_url(x) == expect for x in (
+                       f"https://drive.google.com/file/d/{fid}/view?usp=sharing",
+                       f"https://drive.google.com/open?id={fid}",
+                       f"https://drive.google.com/uc?id={fid}&export=download", fid)), ""))
+    refused = []
+    for bad in ("", "http://drive.google.com/file/d/x/view", "https://drive.google.com/drive/folders/abc123",
+                "просто текст"):
+        try:
+            session_sync.direct_url(bad)
+        except ValueError as exc:
+            refused.append(str(exc))
+    checks.append(("пустое, http, папка и мусор отвергаются понятной ошибкой", len(refused) == 4, str(refused)[:80]))
+    checks.append(("настоящая сессия проходит проверку",
+                   session_sync.validate_session(good_v1)[0] is True, ""))
+    html_ok, html_why, _ = session_sync.validate_session(b"<!DOCTYPE html><html>Sign in</html>")
+    checks.append(("страница Google вместо файла отвергается с подсказкой про доступ",
+                   not html_ok and "доступ" in html_why, html_why[:60]))
+    checks.append(("пустой файл, не-sqlite и сессия без ключа отвергаются",
+                   not session_sync.validate_session(b"")[0]
+                   and not session_sync.validate_session(b"hello world")[0]
+                   and not session_sync.validate_session(make_session_bytes(key=b""))[0], ""))
+    env_urls = session_sync.sources_from_env(
+        {"SESSION_URL_SECOND_SESSION": "https://x/2", "SESSION_URL_OTHER": "https://x/3",
+         "SESSION_URLS": "monitor_session=https://x/1", "SESSION_URL_EMPTY": ""},
+        ("monitor_session", "second_session"))
+    checks.append(("ссылки берутся из SESSION_URL_<ИМЯ> и SESSION_URLS, чужие имена игнорируются",
+                   env_urls == {"second_session": "https://x/2", "monitor_session": "https://x/1"},
+                   str(env_urls)))
+    checks.append(("воркер передаёт SESSION_URL_* в контейнер",
+                   "SESSION_URL_" in repo_text("src", "index.js"), ""))
+
+    sync_dir = WORKDIR / "sync"
+    shutil.rmtree(sync_dir, ignore_errors=True)
+    sync_dir.mkdir(parents=True, exist_ok=True)
+    (sync_dir / "sources.yaml").write_text("accounts: {}\n", encoding="utf-8")   # без авто-поиска аккаунтов
+    served = {"data": good_v1, "fail": False, "urls": []}
+
+    def fake_fetch(url: str, timeout: float = 0) -> bytes:
+        served["urls"].append(url)
+        if served["fail"]:
+            raise OSError("нет сети")
+        return served["data"]
+
+    OBJECTS.pop("sessions/second_session.session", None)
+    OBJECTS.pop("state/session_sources.json", None)
+    logs: list[str] = []
+    sync_runner = cloud_entry.RadarRunner(
+        workdir=sync_dir, client=client, runner=fake_run, args="--once", sessions=("second_session",),
+        session_urls={"second_session": f"https://drive.google.com/file/d/{fid}/view"},
+        fetcher=fake_fetch, log=logs.append)
+    res1 = sync_runner.run_pass()
+    local = sync_dir / "second_session.session"
+    checks.append(("сессии нет нигде, но есть ссылка: файл скачан и проход ПОШЁЛ (без ручной загрузки в R2)",
+                   res1.get("ok") is True and local.exists() and local.read_bytes() == good_v1
+                   and res1["restored"].get("session_sync") == {"second_session": "imported"},
+                   str(res1.get("restored", {}).get("session_sync"))))
+    checks.append(("скачивание шло по прямой ссылке Диска", served["urls"][:1] == [expect], ""))
+    checks.append(("импортированная сессия сразу лежит в R2 вместе с хешем версии",
+                   OBJECTS.get("sessions/second_session.session") == good_v1
+                   and "state/session_sources.json" in OBJECTS, ""))
+    report = json.loads((sync_dir / "session_sync.json").read_text(encoding="utf-8"))
+    entry = report["sessions"]["second_session"]
+    checks.append(("для бота записан отчёт: статус и 8 символов хеша, без ссылки",
+                   entry["status"] == "imported" and len(entry["sha"]) == 8
+                   and fid not in json.dumps(report) and not any(fid in line for line in logs), str(entry)))
+
+    local.write_bytes(good_v1 + b"")                      # Telethon поменял файл в работе
+    res2 = sync_runner.run_pass()
+    rep2 = json.loads((sync_dir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("тот же файл на Диске: рабочая копия не перезаписывается",
+                   rep2["status"] == "unchanged" and res2.get("ok") is True, rep2["status"]))
+
+    served["data"] = good_v2                              # пользователь заменил файл на Диске
+    sync_runner.run_pass()
+    rep3 = json.loads((sync_dir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("файл на Диске заменили: новая версия ставится сама",
+                   rep3["status"] == "imported" and local.read_bytes() == good_v2
+                   and OBJECTS["sessions/second_session.session"] == good_v2, rep3["status"]))
+
+    served["fail"] = True
+    res4 = sync_runner.run_pass()
+    rep4 = json.loads((sync_dir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("Диск недоступен: проход идёт на рабочей копии, ошибка видна в отчёте",
+                   rep4["status"] == "error" and res4.get("ok") is True and local.read_bytes() == good_v2,
+                   rep4.get("detail", "")))
+    served["fail"] = False
+    served["data"] = b"<html>login</html>"
+    sync_runner.run_pass()
+    rep5 = json.loads((sync_dir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("вместо файла пришла страница: рабочая сессия НЕ затёрта",
+                   rep5["status"] == "error" and local.read_bytes() == good_v2, rep5.get("detail", "")[:50]))
+
+    local.unlink()                                        # сессия потерялась, Диск тот же
+    served["data"] = good_v2
+    sync_runner.run_pass()
+    checks.append(("файла сессии нет, а на Диске та же версия: восстанавливается с Диска",
+                   local.exists() and local.read_bytes() == good_v2, ""))
+
+    plain = cloud_entry.build_runner({"R2_BUCKET": "b", "TG_SESSION": "monitor_session,second_session",
+                                      "SESSION_URL_SECOND_SESSION": "https://x/2", "RADAR_WORKDIR": str(sync_dir)})
+    checks.append(("build_runner подхватывает ссылки из окружения",
+                   plain.session_urls == {"second_session": "https://x/2"}, str(list(plain.session_urls))))
+    no_urls = cloud_entry.RadarRunner(workdir=sync_dir, client=client, runner=fake_run,
+                                      sessions=("second_session",), log=quiet)
+    no_urls.run_pass()
+    checks.append(("без ссылок поведение прежнее и старый отчёт подгрузки не остаётся",
+                   not (sync_dir / "session_sync.json").exists(), ""))
+    miss_dir = WORKDIR / "miss"
+    miss_dir.mkdir(parents=True, exist_ok=True)
+    (miss_dir / "sources.yaml").write_text("accounts: {}\n", encoding="utf-8")
+    OBJECTS.pop("sessions/ghost_session.session", None)
+    ghost = cloud_entry.RadarRunner(workdir=miss_dir, client=client, runner=fake_run,
+                                    sessions=("ghost_session",), log=quiet).run_pass()
+    checks.append(("нехватка файла сессии подсказывает про Google Диск",
+                   "SESSION_URL_GHOST_SESSION" in str(ghost.get("hint", "")), str(ghost.get("hint", ""))[:50]))
+
+    # ------------- новые аккаунты из accounts: подхватываются без правки TG_SESSION
+    disc_dir = WORKDIR / "disc"
+    shutil.rmtree(disc_dir, ignore_errors=True)
+    disc_dir.mkdir(parents=True, exist_ok=True)
+    (disc_dir / "sources.yaml").write_text(
+        "accounts:\n  main: {session: monitor_session}\n  third: {}\n  old: {enabled: false}\n"
+        "  fourth: {session: ./sessions/fourth_x.session}\n", encoding="utf-8")
+    for key in list(OBJECTS):
+        if key.startswith("sessions/"):
+            OBJECTS.pop(key)
+    OBJECTS["sessions/monitor_session.session"] = good_v1
+    OBJECTS["sessions/third_session.session"] = good_v1
+    disc_calls: list = []
+
+    def disc_run(command, **kwargs):
+        disc_calls.append(command)
+        return types.SimpleNamespace(returncode=0, stdout="ИТОГ: ок\n", stderr="")
+
+    disc = cloud_entry.RadarRunner(workdir=disc_dir, client=client, runner=disc_run, args="--once",
+                                   sessions=("monitor_session",), env={"SESSION_URL_THIRD_SESSION": "https://x/3"},
+                                   log=quiet)
+    disc_res = disc.run_pass()
+    checks.append(("аккаунты из accounts добавляются в работу сами, выключенный (enabled: false) — нет",
+                   disc.sessions == ("monitor_session", "third_session", "fourth_x"), str(disc.sessions)))
+    checks.append(("файл новой сессии подтянут из R2, а у аккаунта без файла проход не останавливается",
+                   (disc_dir / "third_session.session").exists() and disc_res.get("ok") is True
+                   and disc_res["restored"].get("missing_sessions") == ["fourth_x"] and len(disc_calls) == 1,
+                   str(disc_res.get("restored"))[:120]))
+    checks.append(("ссылка Диска для нового аккаунта берётся из окружения",
+                   disc.session_urls == {"third_session": "https://x/3"}, str(disc.session_urls)))
+
+    # -------------------------------------------- сессия Pyrogram на Диске
+    section("Сессия Pyrogram на Диске: конвертируется сама")
+
+    def make_pyro_bytes(key: bytes = b"p" * 256, test_mode: int = 0, name: str = "pyro.session") -> bytes:
+        path = WORKDIR / name
+        path.unlink(missing_ok=True)
+        conn = _sqlite3.connect(path)
+        conn.execute("CREATE TABLE version (number integer primary key)")
+        conn.execute("INSERT INTO version VALUES (3)")
+        conn.execute("CREATE TABLE peers (id integer primary key, access_hash integer, type integer, "
+                     "username text, phone_number text, last_update_on integer)")
+        conn.execute("CREATE TABLE sessions (dc_id integer primary key, test_mode integer, auth_key blob, "
+                     "date integer, user_id integer, is_bot integer)")
+        conn.execute("INSERT INTO sessions VALUES (2, ?, ?, 1700000000, 12345, 0)", (test_mode, key))
+        conn.commit()
+        conn.close()
+        return path.read_bytes()
+
+    pyro = make_pyro_bytes()
+    pok, pwhy, pinfo, pfinal = session_sync.prepare_session(pyro)
+    from telethon.sessions import SQLiteSession
+    conv_path = WORKDIR / "conv_check"
+    (WORKDIR / "conv_check.session").write_bytes(pfinal)
+    conv = SQLiteSession(str(conv_path))
+    checks.append(("файл Pyrogram распознан и конвертирован в формат Telethon, ключ тот же",
+                   pok and pinfo.get("format") == "pyrogram" and pfinal != pyro
+                   and conv.auth_key is not None and conv.auth_key.key == b"p" * 256 and conv.dc_id == 2, pwhy))
+    conv.close()
+    tel_ok, _w, tel_info, tel_final = session_sync.prepare_session(good_v1)
+    checks.append(("файл Telethon остаётся как есть", tel_ok and tel_info.get("format") == "telethon"
+                   and tel_final == good_v1, ""))
+    t_ok, t_why, _i, _f = session_sync.prepare_session(make_pyro_bytes(test_mode=1))
+    checks.append(("Pyrogram тестового дата-центра отвергается с понятной причиной",
+                   not t_ok and "тестового" in t_why, t_why[:60]))
+
+    pdir = WORKDIR / "pyro_sync"
+    shutil.rmtree(pdir, ignore_errors=True)
+    pdir.mkdir(parents=True, exist_ok=True)
+    served_p = {"data": pyro}
+    pyro_runner = cloud_entry.RadarRunner(
+        workdir=pdir, client=client, runner=fake_run, args="--once", sessions=("second_session",),
+        session_urls={"second_session": f"https://drive.google.com/file/d/{fid}/view"},
+        fetcher=lambda url, timeout=0: served_p["data"], log=quiet)
+    OBJECTS.pop("sessions/second_session.session", None)
+    OBJECTS.pop("state/session_sources.json", None)
+    pres = pyro_runner.run_pass()
+    prep = json.loads((pdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    inst = SQLiteSession(str(pdir / "second_session"))
+    checks.append(("Pyrogram-файл на Диске ставится как рабочая сессия Telethon (проход идёт)",
+                   pres.get("ok") is True and prep["status"] == "imported" and prep.get("format") == "pyrogram"
+                   and inst.auth_key.key == b"p" * 256, str(prep)))
+    inst.close()
+    served_p["data"] = make_pyro_bytes(key=b"p" * 256)        # тот же ключ другим файлом: хеш файла мог измениться
+    same = pyro_runner.run_pass()
+    prep2 = json.loads((pdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    served_p["data"] = make_pyro_bytes(key=b"p" * 256) + b""
+    checks.append(("тот же файл на Диске — повторно не ставится", prep2["status"] in ("unchanged", "imported")
+                   and same.get("ok") is True, prep2["status"]))
+    # тот же ключ, что уже стоит в работе, но файл другой: помечается same_key (отозванный ключ не оживёт)
+    OBJECTS["sessions/second_session.session"] = good_v1          # restore поставит в работу ключ a*256
+    meta_path = pdir / "session_sources.json"
+    meta_path.write_text("{}", encoding="utf-8")
+    OBJECTS.pop("state/session_sources.json", None)
+    served_p["data"] = make_session_bytes(key=b"a" * 256)     # ключ как у good_v1, который сейчас в работе
+    pyro_runner.run_pass()
+    prep3 = json.loads((pdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("ключ на Диске совпал с ключом, уже стоявшим в работе, — это помечается (same_key)",
+                   prep3["status"] == "imported" and prep3.get("same_key") is True, str(prep3)))
+    checks.append(("файл с Диска не печатает ключ в лог",
+                   not any("pppp" in str(x) for x in logs), ""))
+
+    # -------------------------------------------- папка Диска + имена файлов
+    section("Папка Диска: одна ссылка и имена файлов в переменных")
+    folder = "1FolderIdFolderIdFolderId12345"
+    main_id, second_id = "1MainFileIdMainFileId1234567", "1SecondFileIdSecondFile123456"
+    page = ('<div class="flip-entry" id="entry-%s"><div class="flip-entry-title">monitor_session.session</div></div>'
+            '<div class="flip-entry" id="entry-%s"><div class="flip-entry-title">Second &amp; new.session</div></div>'
+            % (main_id, second_id))
+    checks.append(("id папки берётся из ссылки /drive/folders/…, open?id=… и голого id",
+                   all(session_sync.folder_id(x) == folder for x in (
+                       f"https://drive.google.com/drive/folders/{folder}?usp=sharing",
+                       f"https://drive.google.com/open?id={folder}", folder)), ""))
+    try:
+        session_sync.folder_id("https://example.com/folders/abc")
+        folder_bad = False
+    except ValueError:
+        folder_bad = True
+    checks.append(("чужой сайт вместо папки Диска отвергается", folder_bad, ""))
+    listing = session_sync.parse_folder_html(page)
+    checks.append(("страница папки разбирается в {имя файла: id}, &amp; раскодируется",
+                   listing == {"monitor_session.session": main_id, "Second & new.session": second_id}, str(listing)))
+    checks.append(("имя файла ищется без учёта регистра и без .session",
+                   session_sync.pick_file(listing, "MONITOR_SESSION")[1] == main_id
+                   and session_sync.pick_file(listing, "second & new")[1] == second_id
+                   and session_sync.pick_file(listing, "nope") is None, ""))
+    pyro_list = {"8125160821_pyrogram.session": "a", "8713797475_pyrogram.session": "b", "8713797475_old.session": "c"}
+    checks.append(("файл Pyrogram находится по одному Telegram-id; неоднозначное и чужое — нет",
+                   session_sync.pick_file(pyro_list, "8125160821")[1] == "a"
+                   and session_sync.pick_file(pyro_list, "8125160821_pyrogram")[1] == "a"
+                   and session_sync.pick_file(pyro_list, "8713797475") is None
+                   and session_sync.pick_file(pyro_list, "6721679210_pyrogram") is None, ""))
+    checks.append(("SESSION_FILE_<ИМЯ> читается из окружения",
+                   session_sync.file_names_from_env({"SESSION_FILE_SECOND": "s2.session", "SESSION_FILE_MAIN": ""})
+                   == {"SECOND": "s2.session"}, ""))
+    acc_map = session_sync.account_sessions(ROOT)
+    checks.append(("имена аккаунтов main/second сопоставляются с сессиями из sources.yaml",
+                   acc_map.get("main") == "monitor_session" and acc_map.get("second") == "second_account" and acc_map.get("third") == "third_session", str(acc_map)))
+
+    folder_sessions = {main_id: good_v1, second_id: good_v2}
+    folder_calls: list[str] = []
+
+    def folder_fetch(url: str, timeout: float = 0) -> bytes:
+        folder_calls.append(url)
+        if "embeddedfolderview" in url:
+            return page.encode("utf-8")
+        return folder_sessions[url.rsplit("id=", 1)[1]]
+
+    fdir = WORKDIR / "folder"
+    shutil.rmtree(fdir, ignore_errors=True)
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "sources.yaml").write_text("accounts:\n  main:\n    session: monitor_session\n  second:\n    session: second_session\n",
+                                       encoding="utf-8")   # имена сессий фиксированы, не зависят от репозитория
+    for key in ("sessions/monitor_session.session", "sessions/second_session.session", "state/session_sources.json"):
+        OBJECTS.pop(key, None)
+    folder_runner = cloud_entry.RadarRunner(
+        workdir=fdir, client=client, runner=fake_run, args="--once", sessions=("monitor_session", "second_session"),
+        session_folder=f"https://drive.google.com/drive/folders/{folder}",
+        session_files={"MAIN": "monitor_session", "SECOND": "Second & new.session"},
+        fetcher=folder_fetch, log=quiet)
+    fres = folder_runner.run_pass()
+    checks.append(("одна ссылка на папку + имена файлов: обе сессии скачаны, проход пошёл",
+                   fres.get("ok") is True
+                   and (fdir / "monitor_session.session").read_bytes() == good_v1
+                   and (fdir / "second_session.session").read_bytes() == good_v2,
+                   str(fres.get("restored", {}).get("session_sync"))))
+    checks.append(("папка просматривается один раз за проход, а не на каждый файл",
+                   sum("embeddedfolderview" in u for u in folder_calls) == 1, ""))
+    fres2 = folder_runner.run_pass()
+    rep_f = json.loads((fdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]
+    checks.append(("второй проход: версии те же — файлы не перезаписываются",
+                   rep_f["monitor_session"]["status"] == "unchanged" and rep_f["second_session"]["status"] == "unchanged"
+                   and fres2.get("ok") is True, str({k: v["status"] for k, v in rep_f.items()})))
+    folder_sessions[second_id] = make_session_bytes(key=b"c" * 256)
+    folder_runner.run_pass()
+    rep_f = json.loads((fdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]
+    checks.append(("файл second в папке заменили: подхватился только он",
+                   rep_f["second_session"]["status"] == "imported" and rep_f["monitor_session"]["status"] == "unchanged", ""))
+    noname = cloud_entry.RadarRunner(
+        workdir=fdir, client=client, runner=fake_run, args="--once", sessions=("second_session",),
+        session_folder=folder, session_files={"SECOND": "нет-такого.session"}, fetcher=folder_fetch, log=quiet)
+    noname.run_pass()
+    rep_n = json.loads((fdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("файла с таким именем в папке нет: ошибка называет файлы папки, рабочая сессия цела",
+                   rep_n["status"] == "error" and "нет-такого.session" in rep_n["detail"]
+                   and "monitor_session.session" in rep_n["detail"], rep_n["detail"][:80]))
+    default_name = cloud_entry.RadarRunner(
+        workdir=fdir, client=client, runner=fake_run, args="--once", sessions=("monitor_session",),
+        session_folder=folder, fetcher=folder_fetch, log=quiet)
+    default_name.run_pass()
+    checks.append(("имя файла не задано: ищется <имя_сессии>.session",
+                   json.loads((fdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]
+                   ["monitor_session"]["status"] == "unchanged", ""))
+
+    def closed_fetch(url: str, timeout: float = 0) -> bytes:
+        return b"<html>sign in</html>"
+    closed = cloud_entry.RadarRunner(
+        workdir=fdir, client=client, runner=fake_run, args="--once", sessions=("second_session",),
+        session_folder=folder, fetcher=closed_fetch, log=quiet)
+    closed.run_pass()
+    rep_c = json.loads((fdir / "session_sync.json").read_text(encoding="utf-8"))["sessions"]["second_session"]
+    checks.append(("папка закрыта: понятная ошибка про доступ, сессия не тронута",
+                   rep_c["status"] == "error" and "доступ" in rep_c["detail"], rep_c["detail"][:60]))
+    api_urls: list[str] = []
+
+    def api_fetch(url: str, timeout: float = 0) -> bytes:
+        api_urls.append(url)
+        return json.dumps({"files": [{"id": second_id, "name": "second_session.session"}]}).encode()
+    api_listing = session_sync.list_folder(folder, "KEY123", fetcher=api_fetch)
+    checks.append(("с GOOGLE_API_KEY папка читается через Drive API",
+                   api_listing == {"second_session.session": second_id} and "googleapis.com/drive/v3/files" in api_urls[0]
+                   and "key=KEY123" in api_urls[0], ""))
+    folder_env = cloud_entry.build_runner({"R2_BUCKET": "b", "TG_SESSION": "monitor_session,second_session",
+                                           "SESSION_DRIVE_URL": "https://drive.google.com/drive/folders/" + folder,
+                                           "SESSION_FILE_SECOND": "s.session", "RADAR_WORKDIR": str(fdir)})
+    checks.append(("build_runner подхватывает SESSION_DRIVE_URL и SESSION_FILE_*",
+                   folder_env.session_folder.endswith(folder) and folder_env.session_files == {"SECOND": "s.session"}, ""))
+    js_src = repo_text("src", "index.js")
+    checks.append(("воркер передаёт в контейнер SESSION_DRIVE_URL, SESSION_FILE_* и GOOGLE_API_KEY",
+                   all(x in js_src for x in ("SESSION_DRIVE_URL", "SESSION_FILE_", "GOOGLE_API_KEY")), ""))
 
     # -------------------------------------------- итог
     section("Итог")

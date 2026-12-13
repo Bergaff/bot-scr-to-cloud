@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -75,10 +76,11 @@ class FakeTransport:
         self.updates = []
         return pending
 
-    async def send_message(self, chat_id: str, text: str) -> tuple[bool, str]:
+    async def send_message(self, chat_id: str, text: str, keyboard=None) -> tuple[bool, str]:
         if self.fail_next:
             error, self.fail_next = self.fail_next, None
             return False, error
+        self.keyboards = getattr(self, "keyboards", []) + [keyboard]
         self.sent.append((self.clock(), text))
         return True, ""
 
@@ -508,6 +510,31 @@ async def main() -> None:
     checks.append(("дневной лимит выбран и находки идут -> алерт про лимит",
                    any("дневной лимит" in text for text in limit_panel.limit_alerts()),
                    (limit_panel.limit_alerts() or ["(нет)"])[0][:60]))
+    # /reserve: запас до лимита по дням и аккаунтам
+    res_store = HitStore(":memory:")
+    _now = datetime.now(timezone.utc)
+    for index in range(4):                                   # main: сегодня 4 из 10
+        res_store.mark_forwarded("c1", 1 + index, ok=True, mode="forwarded", account="main")
+    for index in range(10):                                  # second: сегодня лимит выбран
+        res_store.mark_forwarded("c2", 100 + index, ok=True, mode="forwarded", account="second")
+    for index in range(3):                                   # а вчера у main: 7 отправлено, 2 сгорело
+        res_store.mark_forwarded("c1", 500 + index, ok=True, mode="forwarded", account="main")
+    res_store.mark_forwarded("c1", 600, ok=False, mode="expired", error="queue_ttl", account="main")
+    yesterday = (_now - timedelta(days=1)).isoformat(timespec="seconds")
+    res_store.conn.execute("UPDATE forwarded SET at=? WHERE msg_id >= 500", (yesterday,))
+    res_store.conn.commit()
+    res_panel = BotPanel(res_store, transport=object(), accounts=[AccountView(name="main", max_per_day=10),
+                                                                  AccountView(name="second", max_per_day=10)])
+    res_text = res_panel.dispatch("/reserve").text
+    checks.append(("/reserve: свободно 6 у main, «лимит» у second, сгоревшее из очереди видно",
+                   "main: 4 из 10 · свободно 6" in res_text and "second: 10 из 10 · лимит" in res_text
+                   and "main: 3 из 10 · свободно 7, сгорело из очереди 1" in res_text, res_text[:200].replace("\n", " | ")))
+    checks.append(("/reserve без пересылок не падает", BotPanel(HitStore(":memory:"), transport=object(), accounts=[AccountView(name="main", max_per_day=10)]
+                   ).dispatch("/reserve").text.startswith("Пересылок ещё не было"), ""))
+    import chats_by_account
+    if chats_by_account.OUT.exists():              # в образе *.md вырезаны — тогда проверять нечего
+        checks.append(("ACCOUNTS.md соответствует sources.yaml (иначе: python chats_by_account.py)",
+                       chats_by_account.main(["--check"]) == 0, ""))
     checks.append(("штатно остановленный аккаунт не считается «молчащим»",
                    not make_panel(stopped_store, clock, FakeTransport(clock)).silent_alerts(),
                    "остановлен -> алерта нет"))
@@ -787,6 +814,176 @@ async def main() -> None:
                    cost_answer.text.splitlines()[1][:56]))
     checks.append(("/cost есть в справке бота, иначе её не найти",
                    any(line[0] == "cost" for line in HELP_LINES), ""))
+
+    section("15b. /version: видно, что деплой дошёл")
+    import release as release_module
+    ver_panel = BotPanel(HitStore(":memory:"), transport=object())
+    ver = ver_panel.dispatch("/version").text
+    info = release_module.describe()
+    checks.append(("/version показывает релиз, код и конфиг", info["release"] in ver
+                   and f"Код: {info['code']}" in ver and "Конфиг sources.yaml" in ver, ver.splitlines()[0]))
+    checks.append(("/version есть в справке и в меню бота", any(line[0] == "version" for line in HELP_LINES), ""))
+    checks.append(("/status тоже несёт версию (последняя строка)",
+                   release_module.short_line() in ver_panel.dispatch("/status").text, ""))
+    checks.append(("первая строка CHANGELOG совпадает с RELEASE (не забыли записать, что нового)",
+                   release_module.CHANGELOG[0][0] == release_module.RELEASE, release_module.RELEASE))
+    fake_root = WORKDIR / "ver_root"
+    (fake_root / "deploy").mkdir(parents=True, exist_ok=True)
+    (fake_root / "monitor.py").write_text("print(1)\n", encoding="utf-8")
+    before = release_module.code_hash(fake_root)
+    (fake_root / "monitor.py").write_text("print(2)\n", encoding="utf-8")
+    after = release_module.code_hash(fake_root)
+    checks.append(("хеш кода меняется при любой правке рабочего файла — деплой виден без ручной версии",
+                   before != after and len(before) == 8 and before != "?", f"{before} -> {after}"))
+    checks.append(("коммит берётся из окружения, если сборка его передала",
+                   release_module.commit({"RADAR_COMMIT": "0123456789abcdef"}) == "01234567"
+                   and release_module.commit({}) == "", ""))
+
+    section("15c. Аккаунты по Telegram-id, привязка чатов, выход из аккаунта")
+    import json as _json
+    acc_store = HitStore(":memory:")
+    acc_panel = BotPanel(acc_store, transport=object(), accounts=[
+        AccountView(name="main", session="monitor_session", max_per_day=180, chats=3),
+        AccountView(name="second", session="second_session", max_per_day=120, chats=2)])
+    put = lambda key, value: acc_store.bot_state_set(key, _json.dumps(value, ensure_ascii=False))   # noqa: E731
+    put("account:main:me", {"id": 8125160821, "name": "Иван", "username": "ivan", "ts": NOW.isoformat()})
+    put("account:main:login", {"ok": True, "ts": NOW.isoformat(), "since": NOW.isoformat()})
+    put("account:main:chats", {"ts": NOW.isoformat(), "items": [
+        {"target": "@a", "title": "Граница Польша", "id": -1001111111111, "status": "ok", "note": ""},
+        {"target": "https://t.me/+Zz", "title": "Закрытый чат", "id": None, "status": "pending",
+         "note": "заявка на вступление отправлена, ждёт одобрения админа"},
+        {"target": "@c", "title": "Публичный чат", "id": -1003333333333, "status": "deferred",
+         "note": "вступление отложено (не больше 3 за проход), дойдёт позже"}]})
+    put("account:main:reads", {"ts": NOW.isoformat(), "chats": 3, "resolved": 2})
+    put("account:second:login", {"ok": False, "ts": NOW.isoformat(), "since": NOW.isoformat(),
+                                 "kind": "AuthKeyDuplicatedError", "text": "Файл сессии повреждён"})
+    put("account:second:chats", {"ts": NOW.isoformat(), "items": [
+        {"target": "@b", "title": "Посылки Минск", "id": -1002222222222, "status": "no_login", "note": ""}]})
+    put("account:second:session", {"status": "imported", "sha": "abcd1234", "at": NOW.isoformat(),
+                                   "checked": NOW.isoformat()})
+    accounts_text = acc_panel.dispatch("/accounts").text
+    checks.append(("/accounts показывает Telegram-id и @username аккаунта",
+                   "id 8125160821" in accounts_text and "@ivan" in accounts_text, ""))
+    checks.append(("/accounts: «вышел из аккаунта» заметен, с причиной и что делать",
+                   "ВЫШЕЛ ИЗ АККАУНТА" in accounts_text and "AuthKeyDuplicatedError" in accounts_text
+                   and "--login-qr --session second_session" in accounts_text, ""))
+    checks.append(("/accounts: видно, что сессия подгружена с Google Диска, и версию",
+                   "подгружена с Google Диска" in accounts_text and "abcd1234" in accounts_text, ""))
+    status_text = acc_panel.dispatch("/status").text
+    checks.append(("/status: красная строка про вышедший аккаунт — в самом верху",
+                   "❌ Аккаунт «second»" in status_text.splitlines()[1] and "main" not in status_text.splitlines()[1], ""))
+    chats_text = acc_panel.dispatch("/chats").text
+    checks.append(("/chats: аккаунт → чаты с Telegram-id и статусом",
+                   "-1001111111111" in chats_text and "Граница Польша" in chats_text
+                   and "ждёт одобрения админа" in chats_text and "id 8125160821" in chats_text
+                   and "вступление отложено" in chats_text and "читается 2 из 3" in chats_text, ""))
+    long_chats_store = HitStore(":memory:")
+    long_items = [{"target": f"@archive{i:03d}", "title": f"Группа {i:03d} " + "Полное название " * 4,
+                   "id": -1003000000000 - i, "status": "ok", "note": ""} for i in range(80)]
+    long_chats_store.bot_state_set("account:third:chats", json.dumps(
+        {"ts": NOW.isoformat(), "items": long_items}, ensure_ascii=False))
+    long_clock = FakeClock()
+    long_transport = FakeTransport(long_clock)
+    long_panel = BotPanel(long_chats_store, chat_id=OWNER, transport=long_transport,
+                          accounts=[AccountView(name="third", chats=len(long_items))],
+                          stats_file=str(WORKDIR / "exports" / "stats.txt"), message_limit=700,
+                          clock=long_clock, sleep=long_clock.sleep)
+    long_answer = await long_panel.handle_update(update(301, "/chats third"))
+    exported_path = Path(long_answer.documents[0]) if long_answer and long_answer.documents else Path()
+    exported_text = exported_path.read_text(encoding="utf-8") if exported_path.is_file() else ""
+    last_title = long_items[-1]["title"]
+    all_rows_exported = all(str(item["id"]) in exported_text and item["title"] in exported_text
+                            for item in long_items)
+    checks.append(("длинный /chats автоматически отправляет полный UTF-8 TXT документом, не теряя строки",
+                   long_answer is not None and len(long_answer.text) <= 700
+                   and "chats-third.txt во вложении" in long_answer.text
+                   and exported_path.suffix == ".txt" and exported_text.startswith("🔗 Привязка")
+                   and all_rows_exported and last_title in exported_text and len(long_transport.sent) == 1
+                   and long_transport.docs == [(long_clock(), str(exported_path))],
+                   f"ответ {len(long_answer.text)} символов, файл {exported_path.name}, все 80 строк: {all_rows_exported}, документов отправлено {len(long_transport.docs)}"))
+    checks.append(("/chats: у вышедшего аккаунта чаты помечены «не вошёл»",
+                   "аккаунт не вошёл (AuthKeyDuplicatedError)" in chats_text and "-1002222222222" in chats_text, ""))
+    only_second = acc_panel.dispatch("/chats second").text
+    checks.append(("/chats <аккаунт> фильтрует; неизвестное имя — понятный ответ",
+                   "Посылки Минск" in only_second and "Граница Польша" not in only_second
+                   and "Нет аккаунта" in acc_panel.dispatch("/chats ghost").text, ""))
+    empty_panel = BotPanel(HitStore(":memory:"), transport=object(), accounts=[AccountView(name="main")])
+    checks.append(("без данных /chats и /accounts не падают и честно пишут «нет данных»",
+                   "нет данных" in empty_panel.dispatch("/chats").text
+                   and "👥 Аккаунты" in empty_panel.dispatch("/accounts").text, ""))
+    checks.append(("/chats есть в справке и в меню бота", any(line[0].startswith("chats") for line in HELP_LINES)
+                   and "chats" in COMMANDS, ""))
+
+    # защищённые чаты: 🔒 в /chats и список подписок в /protected
+    prot_panel_store = HitStore(":memory:")
+    prot_panel_store.bot_state_set("account:main:chats", json.dumps({"ts": datetime.now(timezone.utc).isoformat(),
+        "items": [{"target": "@secret", "title": "Секретный чат", "id": -1001000000007, "status": "ok", "protected": True},
+                  {"target": "@open", "title": "Открытый чат", "id": -1001000000008, "status": "ok", "protected": False}]}))
+    prot_panel_store.bot_state_set("account:main:protected", json.dumps({"ts": datetime.now(timezone.utc).isoformat(),
+        "scanned": 40, "items": [{"title": "Секретный чат", "username": "secret", "id": -1001000000007, "kind": "группа"},
+                                 {"title": "Чужой защищённый канал", "username": "", "id": -1001000000099, "kind": "канал"}]}))
+    prot_panel = BotPanel(prot_panel_store, transport=object(), accounts=[AccountView(name="main"), AccountView(name="second")])
+    prot_chats = prot_panel.dispatch("/chats").text
+    prot_text = prot_panel.dispatch("/protected").text
+    checks.append(("/chats: чат с запретом пересылки помечен 🔒, обычный — нет",
+                   "Секретный чат 🔒" in prot_chats and "Открытый чат 🔒" not in prot_chats and "/protected" in prot_chats,
+                   prot_chats[:160]))
+    checks.append(("/protected: подписки с запретом, видно какие уже в радаре, а какие нет; у second «не проверялся»",
+                   "подписок 40, с запретом 2" in prot_text and "Секретный чат @secret · группа · в радаре" in prot_text
+                   and "Чужой защищённый канал · канал · не в конфиге радара" in prot_text
+                   and "second · список подписок ещё не проверялся" in prot_text, prot_text[:200]))
+    checks.append(("/protected есть в справке и в меню бота",
+                   any(line[0] == "protected" for line in HELP_LINES) and "protected" in COMMANDS, ""))
+
+    section("15d. Очередь: чистка старше суток, /boost, окна лимита")
+    q_store = HitStore(":memory:")
+    for i in range(3):
+        q_store.mark_forwarded("chat", 100 + i, ok=True, mode="forward", account="main")
+    for i in range(4):
+        q_store.queue_forward("chat", 200 + i, account="main")
+    old_stamp = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat(timespec="seconds")
+    q_store.conn.execute("UPDATE forwarded SET at=? WHERE msg_id IN (200, 201)", (old_stamp,))
+    q_store.conn.commit()
+    checks.append(("очередь: позиции старше 24 ч убираются, свежие остаются",
+                   q_store.expire_queue(24, "main") == 2 and q_store.deferred_count("main") == 2, ""))
+    checks.append(("убранные не теряются бесследно: mode=expired, счётчик и отметка в базе",
+                   q_store.conn.execute("SELECT COUNT(*) FROM forwarded WHERE mode='expired'").fetchone()[0] == 2 and q_store.bot_state_get("queue:expired_total") == "2", ""))
+    checks.append(("expire_queue(0) ничего не трогает (чистка выключена)", q_store.expire_queue(0) == 0, ""))
+    q_panel = BotPanel(q_store, transport=object(), accounts=[AccountView(name="main", max_per_day=3),
+                                                              AccountView(name="second", max_per_day=3)])
+    queue_text = q_panel.dispatch("/queue").text
+    checks.append(("/queue говорит, что устаревшее убирается само, и подсказывает /boost",
+                   "убрано 2" in queue_text and "/boost" in queue_text, queue_text.splitlines()[-2][:60]))
+    checks.append(("до /boost лимит выбран: окно 3/3", q_store.forwarded_window("main") == 3
+                   and "3/3 · осталось 0" in q_panel.dispatch("/limits").text, ""))
+    boost = q_panel.dispatch("/boost main")
+    checks.append(("/boost обнуляет счётчик аккаунта: окно 0, а «всего сегодня» помнится",
+                   q_store.forwarded_window("main") == 0 and q_store.forwarded_today("main") == 3
+                   and "счётчик 3/3 → 0" in boost.text and boost.keyboard, boost.text.splitlines()[1]))
+    limits_after = q_panel.dispatch("/limits").text
+    checks.append(("/limits после /boost: 0/3, всего сегодня 3, обнулений 1",
+                   "main: 0/3 · осталось 3" in limits_after and "всего сегодня 3, обнулений 1" in limits_after, ""))
+    import time as _time
+    _time.sleep(1.1)                       # отправка в ту же секунду, что и обнуление, считается «до него»
+    q_store.mark_forwarded("chat", 300, ok=True, mode="forward", account="main")
+    checks.append(("после /boost новые отправки считаются с нуля", q_store.forwarded_window("main") == 1, ""))
+    q_panel.dispatch("/boost"); q_panel.dispatch("/boost")
+    checks.append(("/boost без имени — все аккаунты; с третьего раза за сутки — предупреждение про PEER_FLOOD",
+                   q_store.limit_resets_today("second") == 2 and "PEER_FLOOD" in q_panel.dispatch("/boost").text, ""))
+    checks.append(("/boost с чужим именем — понятный ответ без побочных эффектов",
+                   "Нет аккаунта" in q_panel.dispatch("/boost ghost").text, ""))
+    checks.append(("/boost и кнопки есть в справке и в меню бота",
+                   any(line[0].startswith("boost") for line in HELP_LINES) and "boost" in COMMANDS, ""))
+
+    class KeyTransport(FakeTransport):
+        pass
+    kt = KeyTransport(FakeClock())
+    key_panel = make_panel(HitStore(":memory:"), FakeClock(), kt)
+    await key_panel.handle_updates([{"update_id": 1, "message": {"chat": {"id": int(OWNER)}, "text": "/queue"}},
+                                    {"update_id": 2, "message": {"chat": {"id": int(OWNER)}, "text": "/version"}}])
+    kb = getattr(kt, "keyboards", [])
+    checks.append(("кнопки (/status /queue /limits /boost …) приходят с /queue, а с /version — нет",
+                   len(kb) == 2 and kb[0] and kb[0][1][0]["text"] == "/boost" and not kb[1], str(kb)[:80]))
 
     section("16. Меню бота: команды видны в Telegram, а не только в голове")
 

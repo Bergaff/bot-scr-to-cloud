@@ -37,8 +37,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import BOT_TOKEN_HINT
+from core_telegram import (BOT_TOKEN_HINT, classify_spares, format_auth, format_sessions_summary,
+                           reading_stalled, sessions_summary)
 import metrics as metrics_module
+import release as release_module
 
 API_URL = "https://api.telegram.org"
 MESSAGE_LIMIT = 4000            # реальный лимит Bot API 4096 — берём с запасом на пометки
@@ -46,12 +48,15 @@ POLL_TIMEOUT = 25               # long polling, сек (ТЗ §14.4)
 HEAVY_COMMANDS = {"usage", "stats", "report", "export"}
 
 # Ошибки сессии, после которых аккаунт сам не оживёт: нужен повторный вход (ТЗ §14.6).
-SESSION_FATAL_KINDS = ("AuthKeyDuplicatedError", "PhoneNumberBannedError", "SessionRevoked",
+SESSION_FATAL_KINDS = ("AuthKeyDuplicatedError", "PhoneNumberBannedError", "SessionRevoked", "SessionNotAuthorized",
+                       "EOFError",
                        "SessionPasswordNeededError", "UserDeactivatedBanError")
 
 HELP_LINES = [
     ("status", "общий статус: режим, аптайм, аккаунты, находки, очередь, ошибки"),
-    ("accounts", "по каждому аккаунту: жив ли, пульс, счётчик/лимит, ошибки"),
+    ("accounts", "по каждому аккаунту: Telegram-id, вошёл ли, пульс, счётчик/лимит, ошибки"),
+    ("chats [аккаунт]", "к каким чатам привязан каждый аккаунт: название, Telegram-id, статус; длинный список — полным .txt файлом"),
+    ("protected", "чаты с запретом пересылки и копирования среди подписок аккаунтов"),
     ("stats [N]", "статистика за N дней (по умолчанию 7)"),
     ("report", "прислать файл stats.txt документом"),
     ("queue", "очередь отложенных пересылок: сколько и что самое старое"),
@@ -65,11 +70,27 @@ HELP_LINES = [
     ("export [N]", "stats.csv за N дней документом (+ находки за 24 ч)"),
     ("top", "топ чатов за сутки по находкам"),
     ("limits", "лимиты пересылок и сколько осталось по аккаунтам"),
+    ("security [аккаунт]", "кто сидит в аккаунте: сеансы с устройством, IP и страной; ключ сессии; последний вход радара"),
+    ("spares", "запасные аккаунты на Google Диске: сколько свободных, какие уже использованы или не подошли"),
+    ("reserve [N]", "по дням: сколько не хватило до лимита у каждого аккаунта (свободный запас: пора ли добавлять чаты или аккаунты)"),
+    ("boost [аккаунт]", "пробить лимит: обнулить счётчик пересылок, очередь пойдёт ещё на целый лимит"),
     ("why <id|ссылка>", "почему сообщение взяли или не взяли"),
     ("cost", "стоимость работы в облаке: расход и сколько это в деньгах"),
+    ("version", "версия обновления: релиз, код и конфиг — видно, что деплой дошёл"),
 ]
 
 COMMANDS = {line[0].split()[0] for line in HELP_LINES}
+
+# Постоянные кнопки под полем ввода: нажатие шлёт боту текст команды (обычное сообщение).
+KEYBOARD_ROWS = [[{"text": "/status"}, {"text": "/queue"}, {"text": "/limits"}],
+                 [{"text": "/boost"}, {"text": "/accounts"}, {"text": "/chats"}]]
+KEYBOARD_COMMANDS = {"help", "start", "queue", "limits", "boost"}
+
+CHAT_STATUS_FALLBACK = {"deferred": "вступление отложено", "pending": "ждёт одобрения админа",
+                        "requested": "заявка подана, ждёт одобрения админа",
+                        "gave_up": "заявки не принимают — вступи вручную с другого аккаунта",
+                        "not_member": "аккаунт не в чате", "error": "ошибка",
+                        "no_login": "аккаунт не вошёл"}
 
 
 # -----------------------------------------------------------------------------
@@ -93,6 +114,37 @@ def local_time(value: str | datetime | None) -> str:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return stamp.astimezone().strftime("%H:%M")
+
+
+def local_when(value: str | datetime | None) -> str:
+    """Сегодня — «21:12», раньше — «16.11 21:12» (последняя ошибка может быть недельной давности)."""
+    stamp = value
+    if isinstance(stamp, str):
+        try:
+            stamp = datetime.fromisoformat(stamp)
+        except ValueError:
+            return ""
+    if not isinstance(stamp, datetime):
+        return ""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    local = stamp.astimezone()
+    return local.strftime("%H:%M") if local.date() == datetime.now().astimezone().date() else local.strftime("%d.%m %H:%M")
+
+
+def local_stamp(value: str | datetime | None) -> str:
+    """UTC ISO-строка -> «04.10 12:10» местного времени (когда важна дата, а не только время)."""
+    stamp = value
+    if isinstance(stamp, str):
+        try:
+            stamp = datetime.fromisoformat(stamp)
+        except ValueError:
+            return ""
+    if not isinstance(stamp, datetime):
+        return ""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone().strftime("%d.%m %H:%M")
 
 
 def minutes_ago(value: str | datetime | None) -> float | None:
@@ -161,6 +213,7 @@ class Answer:
     text: str = ""
     documents: list[str] = field(default_factory=list)
     heavy: bool = False
+    keyboard: bool = False    # приложить к ответу постоянные кнопки (/status, /queue, /boost…)
     ping: bool = False        # /ping: текст дополняется замером задержки уже в async-слое
 
 
@@ -228,12 +281,13 @@ class HttpTransport:
             raise RuntimeError(str(result.get("description") or result))
         return result.get("result") or []
 
-    async def send_message(self, chat_id: str, text: str) -> tuple[bool, str]:
+    async def send_message(self, chat_id: str, text: str, keyboard: list | None = None) -> tuple[bool, str]:
+        payload = {"chat_id": chat_id, "text": text[:4096], "disable_web_page_preview": True}
+        if keyboard:                       # постоянные кнопки: нажатие просто присылает текст команды
+            payload["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True,
+                                       "is_persistent": True}
         try:
-            result = await asyncio.to_thread(
-                self._request, "sendMessage",
-                {"chat_id": chat_id, "text": text[:4096], "disable_web_page_preview": True},
-            )
+            result = await asyncio.to_thread(self._request, "sendMessage", payload)
         except Exception as exc:                                  # noqa: BLE001
             return False, _bot_error_text(exc)
         if result.get("ok"):
@@ -671,7 +725,7 @@ class BotPanel:
             return
         await self._throttle(answer)
         if answer.text:
-            ok, error = await self._send(answer.text)
+            ok, error = await self._send(answer.text, keyboard=answer.keyboard)
             if error:
                 self._log_error("bot_api", f"ответ не ушёл: {error}")
                 wait = retry_after_of(error)
@@ -692,9 +746,11 @@ class BotPanel:
             await self._sleep(wait)
         self._last_send = self._clock()
 
-    async def _send(self, text: str) -> tuple[bool, str]:
+    async def _send(self, text: str, keyboard: bool = False) -> tuple[bool, str]:
         if self.transport is None or not self.owner_chat:
             return False, "панель не подключена к боту"
+        if keyboard:
+            return await self.transport.send_message(self.owner_chat, text, keyboard=KEYBOARD_ROWS)
         return await self.transport.send_message(self.owner_chat, text)
 
     async def _send_document(self, path: str, caption: str = "") -> tuple[bool, str]:
@@ -738,7 +794,7 @@ class BotPanel:
             return Answer(f"⚠️ /{head} не сработала: {type(exc).__name__}. "
                           f"Повтори позже или посмотри /errors")
         if isinstance(result, str):
-            return Answer(result, heavy=head in HEAVY_COMMANDS)
+            return Answer(result, heavy=head in HEAVY_COMMANDS, keyboard=head in KEYBOARD_COMMANDS)
         return result
 
     def _heavy_guard(self, name: str) -> str | None:
@@ -797,8 +853,24 @@ class BotPanel:
         else:
             status, alive = f"молчит {int(age)} мин", False
 
+        # пульс = «на связи»; читает ли аккаунт на самом деле, видно только по прочитанному
+        try:
+            read_today, read_avg = self.store.account_reads(name)
+        except Exception:                                     # noqa: BLE001
+            read_today, read_avg = 0, 0.0
+        stalled = alive and reading_stalled(read_today, read_avg, self._hour())
+        if stalled:
+            status = "на связи, но не читает"
+
         return {
+            "read_today": read_today,
+            "read_avg": read_avg,
+            "stalled": stalled,
+            "read_health": self._state_json(f"account:{name}:reads"),
             "name": name,
+            "me": self._state_json(f"account:{name}:me"),
+            "login": self._state_json(f"account:{name}:login"),
+            "session_sync": self._state_json(f"account:{name}:session"),
             "session": view.session or f"{name}_session",
             "chats": view.chats,
             "max_per_day": view.max_per_day,
@@ -813,8 +885,64 @@ class BotPanel:
             "errors_today": errors_today,
             "last_error": (last_error or [{}])[0] if last_error else {},
             "forwarded_today": self.store.forwarded_today(name),
+            "forwarded_window": self.store.forwarded_window(name),
+            "resets_today": self.store.limit_resets_today(name),
             "queue": self.store.deferred_count(name),
         }
+
+    def _hour(self) -> int:
+        return datetime.now().astimezone().hour
+
+    def _state_json(self, key: str) -> dict:
+        """JSON-запись из bot_state (её кладёт монитор). Нет записи или мусор — пустой словарь."""
+        try:
+            data = json.loads(self.store.bot_state_get(key) or "{}")
+        except (ValueError, TypeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def broken_logins(self) -> list[tuple[str, dict]]:
+        """Аккаунты, которые в последнем проходе не вошли в Telegram (выход из аккаунта и т. п.)."""
+        found = []
+        for view in self.known_accounts():
+            login = self._state_json(f"account:{view.name}:login")
+            if login.get("ok") is False:
+                found.append((view.name, login))
+        return found
+
+    def _login_lines(self, state: dict) -> list[str]:
+        """Строки про вход аккаунта: кто это в Telegram, не вышел ли, откуда сессия."""
+        lines = []
+        me = state.get("me") or {}
+        if me.get("id"):
+            who = str(me.get("name") or "").strip()
+            username = f" @{me['username']}" if me.get("username") else ""
+            lines.append(f"   Telegram: {who}{username} · id {me['id']}")
+        login = state.get("login") or {}
+        if login.get("ok") is False:
+            since = local_stamp(login.get("since") or login.get("ts"))
+            lines.append(f"   ❌ ВЫШЕЛ ИЗ АККАУНТА / не вошёл с {since}: "
+                         f"{login.get('kind') or '?'} — {str(login.get('text') or '')[:120]}")
+            lines.append("   Что делать: новый вход (start.bat --login-qr --session "
+                         f"{state['session']}) и замена файла сессии на Google Диске "
+                         "(подробно — в сообщении бота и DEPLOY.md)")
+        elif login.get("ok") is True:
+            lines.append(f"   ✅ вход в Telegram успешен ({local_stamp(login.get('ts'))})")
+        drive = state.get("session_sync") or {}
+        status = drive.get("status")
+        if login.get("ok") is False and drive.get("same_key"):
+            lines.append("   ⚠️ ключ в файле на Диске тот же, что уже отозван — такой файл не поможет: "
+                         "нужен НОВЫЙ вход (QR), а не копия старой сессии")
+        if status == "imported":
+            lines.append(f"   сессия подгружена с Google Диска {local_stamp(drive.get('at'))} "
+                         f"(версия {drive.get('sha', '?')})")
+        elif status == "unchanged":
+            lines.append(f"   сессия с Google Диска: версия {drive.get('sha', '?')} "
+                         f"(подгружена {local_stamp(drive.get('at'))}), новой пока нет")
+        elif status == "error":
+            lines.append(f"   ⚠️ ссылка на сессию не сработала: {drive.get('detail', 'без пояснений')} "
+                         f"(проверка {local_stamp(drive.get('checked'))})")
+        return lines
 
     def account_states(self) -> list[dict]:
         return [self.account_state(view) for view in self.known_accounts()]
@@ -861,6 +989,10 @@ class BotPanel:
         mode_text = "A (слушатель)" if self.mode == "A" else "B (проходы по расписанию)"
         uptime = self.uptime_seconds()
         lines = [f"📡 Радар · режим {mode_text} · жив {metrics_module.format_duration(uptime)}"]
+        for broken_name, login in self.broken_logins():
+            lines.append(f"❌ Аккаунт «{broken_name}» вышел из Telegram / не вошёл с "
+                         f"{local_stamp(login.get('since') or login.get('ts'))} "
+                         f"({login.get('kind') or '?'}) — подробности: /accounts")
         lines.append(f"Аккаунты: {len(states)} · чаты: {chats_total} · "
                      f"прочитано всего: {metrics_module.format_number(read_total)} "
                      f"(за час: {metrics_module.format_number(read_hour)})")
@@ -879,7 +1011,29 @@ class BotPanel:
             updated = self.store.last_heartbeat()
             age = minutes_ago(updated.get("ts")) if updated else None
             lines.append(f"Данные из базы (обновлено {ago_text(age)})")
-        lines.append(f"Обновлено: {datetime.now().astimezone().strftime('%H:%M')}")
+        lines.append(f"Обновлено: {datetime.now().astimezone().strftime('%H:%M')} · {release_module.short_line()}")
+        return "\n".join(lines)
+
+    def cmd_version(self) -> str:
+        """Какая версия реально работает: после деплоя «код» и релиз должны смениться."""
+        info = release_module.describe()
+        lines = [f"🧩 Версия радара: релиз {info['release']}",
+                 f"Код: {info['code']} (хеш рабочих файлов — меняется при любом обновлении)",
+                 f"Конфиг sources.yaml: {info['config']}"
+                 + (f" · чатов {sum(v.chats for v in self.known_accounts()) or len(self.titles)}"
+                    if (self.accounts or self.titles) else "")]
+        if info["commit"]:
+            lines.append(f"Коммит: {info['commit']}")
+        start = self.store.last_heartbeat(kind="start")
+        if start and start.get("ts"):
+            age = minutes_ago(start["ts"])
+            lines.append(f"Последний запуск радара: {local_time(start['ts'])} ({ago_text(age)})")
+        lines.append("")
+        lines.append("Что нового:")
+        lines += [f"  {name} — {text}" for name, text in info["changelog"][:3]]
+        lines.append("")
+        lines.append("Как проверить деплой: запомни «Код» сейчас, после выкладки и одного прохода "
+                     "(до 10 минут) отправь /version ещё раз — код и релиз должны смениться.")
         return "\n".join(lines)
 
     def cmd_accounts(self) -> str:
@@ -887,8 +1041,14 @@ class BotPanel:
         lines = [f"👥 Аккаунты ({len(states)})"]
         for index, state in enumerate(states, start=1):
             lines.append("")
-            mark = "" if state["alive"] else " ⚠️"
+            mark = "" if state["alive"] and not state.get("stalled") else " ⚠️"
             lines.append(f"{index}) {state['name']} · {state['status']}{mark}")
+            lines += self._login_lines(state)
+            snap = self._state_json(f"account:{state['name']}:auths")
+            snap_items = [i for i in snap.get("items", []) if isinstance(i, dict)]
+            if snap_items:
+                lines.append(f"   👁 {format_sessions_summary(sessions_summary(snap_items, snap.get('ts')))}"
+                             f" (на {local_stamp(snap.get('ts'))}; подробности — /security {state['name']})")
             lines.append(self._account_pulse_line(state))
             event = state["event"]
             chats_note = f"чатов {state['chats']}" if state["chats"] else "чатов н/д"
@@ -897,6 +1057,7 @@ class BotPanel:
                 chat = self._chat_label(event.get("chat_key"))
                 event_note = f" · последнее событие {local_time(event['ts'])} ({chat})"
             lines.append(f"   {chats_note}{event_note}")
+            lines.append(self._read_line(state))
             limit = state["max_per_day"]
             lines.append(f"   переслано сегодня {state['forwarded_today']}"
                          + (f"/{limit}" if limit else "") + f" · в очереди {state['queue']}")
@@ -905,6 +1066,34 @@ class BotPanel:
         lines.append("Молчание = нет пульса. Проверить сессии вручную (радар должен быть "
                      "остановлен): monitor.py --check-sessions")
         return "\n".join(lines)
+
+    def _read_line(self, state: dict) -> str:
+        """Чтение: сколько прочитано сегодня против обычного и как прошёл последний проход по чатам."""
+        average = float(state.get("read_avg") or 0)
+        line = f"   📖 прочитано сегодня {state.get('read_today', 0)}" + (f" (обычно ≈{average:.0f} в день)" if average else "")
+        health = state.get("read_health") or {}
+        if health:
+            line += f" · чатов доступно {health.get('resolved', 0)} из {health.get('chats', 0)}"
+            if health.get("failed"):
+                kinds = ", ".join(f"{kind} ×{count}" for kind, count in (health.get("kinds") or {}).items())
+                line += f" · ⚠️ не прочиталось {health['failed']} ({kinds})"
+            if health.get("left"):
+                line += f" · не дошли до {health['left']} (время вышло)"
+        unresolved = health.get("unresolved_by_status") or {}
+        if unresolved:
+            short = {"deferred": "отложены до следующих проходов", "error": "не разрешились (ошибка)", "pending": "заявка ждёт админа",
+                     "requested": "заявка подана", "gave_up": "заявки не принимают", "not_member": "аккаунт не в чате",
+                     "no_login": "аккаунт не вошёл"}
+            line += "\n   🧩 не в работе: " + ", ".join(f"{n} — {short.get(c, c)}" for c, n in
+                                                       sorted(unresolved.items(), key=lambda kv: -kv[1]))
+        timing = health.get("timing") or {}
+        if timing and (health.get("left") or unresolved or state.get("stalled") or int(timing.get("slept_s") or 0) >= 30):
+            line += (f"\n   ⏱ последний проход: подготовка чатов {timing.get('setup_s', 0)} с, чтение {timing.get('read_s', 0)} с"
+                     + (f"; Telegram заставил ждать {timing['slept_s']} с ({timing.get('flood_label') or '?'})"
+                        if int(timing.get("slept_s") or 0) else ""))
+        if state.get("stalled"):
+            line += "\n   ⚠️ аккаунт на связи, но читает ноль или почти ничего: новый аккаунт без членства в чатах, ожидание FloodWait, заморозка или недоступные чаты — смотри /chats"
+        return line
 
     def _account_pulse_line(self, state: dict) -> str:
         pulse = state["pulse"]
@@ -940,10 +1129,10 @@ class BotPanel:
         if last.get("ts"):
             kind = str(last.get("kind") or "?")
             if "FloodWait" in kind and flood_note:
-                pieces.append(f"последняя ошибка {local_time(last['ts'])} · {flood_note}")
+                pieces.append(f"последняя ошибка {local_when(last['ts'])} · {flood_note}")
                 flood_note = ""                 # уже показали — второй раз не повторяем
             else:
-                piece = f"последняя ошибка {local_time(last['ts'])} · {kind}"
+                piece = f"последняя ошибка {local_when(last['ts'])} · {kind}"
                 text = str(last.get("text") or "").strip()
                 if text:
                     piece += f": {text[:60]}"
@@ -955,6 +1144,208 @@ class BotPanel:
         elif not pieces:
             pieces.append(f"ошибок за сутки {errors}")
         return "   " + " · ".join(pieces)
+
+    def cmd_chats(self, account: str = "") -> str | Answer:
+        """Какой аккаунт к каким чатам привязан: название, Telegram-id чата и статус."""
+        want = (account or "").strip().lower()
+        views = [view for view in self.known_accounts() if not want or view.name.lower() == want]
+        if not views:
+            names = ", ".join(view.name for view in self.known_accounts())
+            return f"Нет аккаунта «{account}». Есть: {names}"
+        icons = {"ok": "✅", "deferred": "⏳", "pending": "⏳", "requested": "📨", "gave_up": "🛑", "not_member": "🚫",
+                 "error": "⚠️", "no_login": "❌"}
+        lines = ["🔗 Привязка чатов к аккаунтам (по Telegram-id)"]
+        for view in views:
+            me = self._state_json(f"account:{view.name}:me")
+            data = self._state_json(f"account:{view.name}:chats")
+            items = [item for item in data.get("items", []) if isinstance(item, dict)]
+            login = self._state_json(f"account:{view.name}:login")
+            head = f"{view.name}"
+            if me.get("id"):
+                head += f" · {me.get('name') or ''}" + (f" @{me['username']}" if me.get("username") else "")
+                head += f" · id {me['id']}"
+            ok_count = sum(1 for item in items if item.get("status") == "ok")
+            # /accounts считает сущности, реально переданные в чтение (monitor.meta). Это может включать
+            # публичный чат со статусом «⏳» из-за очереди вступления: он всё равно читается без членства.
+            # Берём тот же счётчик только если health относится к текущему списку чатов; иначе — fallback на ok.
+            health = self._state_json(f"account:{view.name}:reads")
+            read_count = ok_count
+            try:
+                health_total = int(health.get("chats", -1))
+                health_resolved = int(health.get("resolved", -1))
+                health_is_current = (health_total == len(items) and 0 <= health_resolved <= len(items)
+                                     and str(health.get("ts") or "") >= str(data.get("ts") or "")
+                                     and login.get("ok") is not False)
+                if health_is_current:
+                    read_count = health_resolved
+            except (TypeError, ValueError):
+                pass
+            lines.append("")
+            lines.append(f"{head} · читается {read_count} из {len(items)}")
+            if login.get("ok") is False:
+                lines.append(f"  ❌ аккаунт не вошёл ({login.get('kind') or '?'}) — чаты ниже не читаются")
+            if not items:
+                lines.append("  нет данных (проход ещё не отрабатывал или у аккаунта нет чатов)")
+                continue
+            for item in sorted(items, key=lambda x: (x.get("status") != "ok", str(x.get("title") or x.get("target")))):
+                status = str(item.get("status") or "")
+                mark = icons.get(status, "•")
+                title = str(item.get("title") or item.get("target") or "?")
+                chat_id = item.get("id")
+                row = f"  {mark} {title}" + (" 🔒" if item.get("protected") else "") \
+                    + (f" · {chat_id}" if chat_id else " · id н/д")
+                if status != "ok":
+                    row += f" — {item.get('note') or CHAT_STATUS_FALLBACK.get(status, status)}"
+                lines.append(row)
+            if data.get("ts"):
+                lines.append(f"  обновлено {local_stamp(data['ts'])}")
+        if any(item.get("protected") for view in views
+               for item in self._state_json(f"account:{view.name}:chats").get("items", []) if isinstance(item, dict)):
+            lines += ["", "🔒 — в чате запрещена пересылка: находки приходят текстом со ссылкой. Все такие чаты: /protected"]
+        full_text = "\n".join(lines)
+        if len(full_text) <= self.message_limit:
+            return full_text
+        account_slug = "-".join(view.name for view in views) or "all"
+        account_slug = re.sub(r"[^\w-]+", "-", account_slug, flags=re.UNICODE).strip("-") or "all"
+        filename = f"chats-{account_slug}.txt"
+        path = Path(self.stats_file).parent / filename
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(full_text, encoding="utf-8")
+        except Exception as exc:                            # noqa: BLE001
+            self._log_error("chats_export", f"{type(exc).__name__}: {exc}")
+            return truncate(full_text, self.message_limit, hint="файл TXT не удалось создать")
+        return Answer(text=truncate(full_text, self.message_limit, hint=f"{filename} во вложении"),
+                      documents=[str(path)])
+
+    def cmd_security(self, account: str = "") -> str:
+        """Сеансы аккаунта (устройство, приложение, IP, страна), отпечаток ключа сессии и когда радар был в аккаунте."""
+        want = (account or "").strip().lower()
+        views = [view for view in self.known_accounts() if not want or view.name.lower() == want]
+        if not views:
+            return f"Нет аккаунта «{account}»."
+        lines = ["🛡 Безопасность аккаунтов"]
+        for view in views:
+            login = self._state_json(f"account:{view.name}:login")
+            key = self._state_json(f"account:{view.name}:key")
+            snap = self._state_json(f"account:{view.name}:auths")
+            items = [i for i in snap.get("items", []) if isinstance(i, dict)]
+            state = ("вошёл" if login.get("ok") else f"НЕ вошёл ({login.get('kind') or '?'})") if login else "нет данных"
+            lines += ["", f"{view.name}: {state}"]
+            if login.get("last_ok") and not login.get("ok"):
+                lines.append(f"  последний раз радар работал: {local_stamp(login['last_ok'])}")
+            if key.get("id"):
+                lines.append(f"  ключ сессии {key['id']} (работает с {local_stamp(key.get('since'))})")
+            if not items:
+                lines.append("  список сеансов ещё не снимался (первый снимок — в ближайший проход вошедшего аккаунта)")
+                continue
+            lines.append(f"  👁 {format_sessions_summary(sessions_summary(items, snap.get('ts')))}")
+            lines.append(f"  сеансов {len(items)} на {local_stamp(snap.get('ts'))}:")
+            lines += ["  • " + format_auth(item) for item in items]
+        lines += ["", "Незнакомый сеанс — Telegram → Настройки → Устройства → завершить. Новые чужие входы бот присылает сам (🚨)."]
+        return truncate("\n".join(lines), self.message_limit, hint="/security <аккаунт>")
+
+    def cmd_spares(self) -> str:
+        """Запасные файлы сессий в папке Диска: свободные, уже поставленные вместо умерших, отбракованные."""
+        scan = self._state_json("spare:scan")
+        used = self._state_json("spare:used")
+        bad = self._state_json("spare:bad")
+        lines = ["🧰 Запасные аккаунты (Google Диск)"]
+        names, ids = set(scan.get("names") or []), set(scan.get("ids") or [])
+
+        pinned = scan.get("pinned") or {}
+
+        def on_drive(rec: dict) -> bool:
+            """Файл ещё лежит на Диске (нет данных о папке — считаем, что лежит; заменённый новым — нет).
+            Файлы, закреплённые за аккаунтом (по его Telegram-id в имени), в запасных не числятся вовсе."""
+            if rec.get("gone") or rec.get("name") in pinned:
+                return False
+            if not (names or ids) or scan.get("error"):
+                return True
+            return (rec.get("fid") in ids) if rec.get("fid") else (rec.get("name") in names)
+        taken = {v.get("name") for table in (used, bad) for v in table.values() if isinstance(v, dict) and on_drive(v)}
+        if not scan:
+            lines.append("Папка Диска ещё не проверялась (или SESSION_DRIVE_URL не задан). Проверка — раз в полчаса в проходе.")
+        else:
+            free = [name for name in scan.get("free", []) if name not in taken]
+            lines.append(f"Проверено {local_stamp(scan.get('ts'))}: свободных файлов {len(free)}"
+                         + (f" — {', '.join(free[:10])}" if free else ""))
+            if scan.get("error"):
+                lines.append(f"  ⚠️ папка не открылась: {scan['error']}")
+        logins = {str(v.get("account")): self._state_json(f"account:{v.get('account')}:login")
+                  for v in used.values() if isinstance(v, dict)}
+        mes = {a: self._state_json(f"account:{a}:me") for a in logins}
+        dead, alive = classify_spares(used, logins, mes)
+        # файлы, которых на Диске уже нет, в списке не показываем (работающих запасных это не касается)
+        hidden = (len([v for v in dead if not on_drive(v) and v.get("name") not in pinned])
+                  + len([v for v in bad.values() if isinstance(v, dict) and not on_drive(v) and v.get("name") not in pinned]))
+        dead = [v for v in dead if on_drive(v)]
+        bad = {k: v for k, v in bad.items() if not isinstance(v, dict) or on_drive(v)}
+        # «снят вручную»: в аккаунте теперь другой файл (твой); сам запасной мог остаться живым
+        taken_off = [v for v in dead if str(v.get("died_kind") or "").startswith("файл аккаунта заменён вручную")]
+        dead = [v for v in dead if v not in taken_off]
+        need = len(dead) + len(bad)
+        if need:
+            lines.append(f"♻️ Надо убрать с Диска и заменить новыми: {need} (отработали {len(dead)}, не подошли {len(bad)})")
+        if dead:
+            lines += ["", "🪦 Отработали — после установки аккаунт снова вышел (файл удалить, положить новый):"]
+            for v in dead:
+                try:
+                    lived = (datetime.fromisoformat(v["died_at"]) - datetime.fromisoformat(v["at"])).total_seconds() / 3600
+                    lived_text = f"{lived:.0f} ч" if lived >= 1 else "< 1 ч"
+                except (KeyError, TypeError, ValueError):
+                    lived_text = "?"
+                when = local_stamp(v.get("died_at")) or "время неизвестно"
+                lines.append(f"  • {v.get('name')} · был на «{v.get('account')}» · {v.get('tg_name') or '?'} "
+                             f"(id {v.get('tg_id')}) · проработал {lived_text} · снят {when} "
+                             f"({'заменён следующим запасным' if v.get('died_kind') == 'replaced' else (v.get('died_kind') or '?')})")
+        if taken_off:
+            lines += ["", "↩️ Сняты с аккаунта: ты положил на его место свой файл. Сам запасной мог остаться живым — "
+                          "радар в ближайшие полчаса вернёт его в свободные и проверит; удалять пока не нужно:"]
+            lines += [f"  • {v.get('name')} · был на «{v.get('account')}» · {v.get('tg_name') or '?'} (id {v.get('tg_id')})"
+                      for v in taken_off]
+        if alive:
+            lines += ["", "✅ Работают сейчас (пока не трогать):"]
+            lines += [f"  • {v.get('name')} → «{v.get('account')}» · {v.get('tg_name') or '?'} (id {v.get('tg_id')}) · "
+                      f"с {local_stamp(v.get('at'))}" for v in alive]
+        if bad:
+            lines += ["", "Не подошли — тоже можно удалить с Диска (повторно не пробуются, пока файл не заменён):"]
+            lines += [f"  • {v.get('name')}: {v.get('why')}" for v in bad.values()]
+        if pinned:
+            lines += ["", "🔒 Закреплены за аккаунтами — это не запасные, не удалять и не переименовывать:"]
+            lines += [f"  • {name} → «{acc}»" for name, acc in sorted(pinned.items())]
+        if hidden:
+            lines += ["", f"(скрыто {hidden}: этих файлов уже нет на Диске)"]
+        lines += ["", "Как добавить запасной: положи файл .session (Telethon или Pyrogram) в ту же папку Диска под любым "
+                      "именем, не совпадающим с рабочими аккаунтами. Когда рабочий аккаунт выйдет, радар сам подберёт "
+                      "первый годный и поставит на его место. Один и тот же аккаунт не должен лежать в двух местах."]
+        return truncate("\n".join(lines), self.message_limit)
+
+    def cmd_protected(self) -> str:
+        """Подписки аккаунтов, где отключено сохранение контента: пересылка оттуда невозможна."""
+        lines = ["🔒 Чаты с запретом пересылки и копирования",
+                 "Находки из них приходят в бот не пересылкой, а текстом со ссылкой на сообщение."]
+        for view in self.known_accounts():
+            data = self._state_json(f"account:{view.name}:protected")
+            chats = self._state_json(f"account:{view.name}:chats")
+            radar_ids = {str(item.get("id")) for item in chats.get("items", []) if isinstance(item, dict)
+                         and item.get("id") and item.get("protected")}
+            lines.append("")
+            if not data.get("ts"):
+                lines.append(f"{view.name} · список подписок ещё не проверялся (проверка идёт раз в сутки в проходе)")
+                continue
+            items = [item for item in data.get("items", []) if isinstance(item, dict)]
+            lines.append(f"{view.name} · подписок {data.get('scanned', '?')}, с запретом {len(items)} "
+                         f"· проверено {local_stamp(data['ts'])}")
+            for item in sorted(items, key=lambda x: str(x.get("title") or "")):
+                name = str(item.get("title") or item.get("username") or "?")[:40]
+                user = f" @{item['username']}" if item.get("username") else ""
+                where = "в радаре" if str(item.get("id")) in radar_ids else "не в конфиге радара"
+                lines.append(f"  🔒 {name}{user} · {item.get('kind') or 'чат'} · {where}")
+        if len(lines) == 2:
+            lines.append("")
+            lines.append("Нет данных об аккаунтах.")
+        return truncate("\n".join(lines), self.message_limit)
 
     def cmd_stats(self, days: str = "") -> Answer:
         blocked = self._heavy_guard("stats")
@@ -985,7 +1376,7 @@ class BotPanel:
             if own:
                 limit = state["max_per_day"]
                 lines.append(f"  {state['name']}: {own}"
-                             + (f" (лимит {state['forwarded_today']}/{limit})" if limit else ""))
+                             + (f" (лимит {state['forwarded_window']}/{limit})" if limit else ""))
         oldest = self.store.deferred_oldest()
         if oldest:
             lines.append(f"Самая старая позиция висит с {local_time(oldest)} "
@@ -997,7 +1388,15 @@ class BotPanel:
             lines.append(f"  {local_time(item.get('at'))} · {label}"
                          + (f" · {item['direction']}" if item.get("direction") else "")
                          + f"\n    {link}")
-        lines.append("Добор идёт первым делом при следующем запуске (и сразу после полуночи).")
+        expired = self._state_json("queue:last_expired")
+        if expired.get("count"):
+            lines.append(f"Устаревшее (старше {expired.get('hours', 24):g} ч) убирается само: в последний раз "
+                         f"{local_stamp(expired.get('ts'))} убрано {expired['count']}, "
+                         f"всего убрано {self.store.bot_state_get('queue:expired_total') or expired['count']}.")
+        else:
+            lines.append("Позиции старше суток убираются из очереди сами — объявление уже неактуально.")
+        lines.append("Добор идёт первым делом при следующем запуске (и сразу после полуночи). "
+                     "Не хочешь ждать полуночи — /boost обнулит лимит.")
         return "\n".join(lines)
 
     def cmd_last(self, count: str = "") -> str:
@@ -1193,20 +1592,92 @@ class BotPanel:
 
     def cmd_limits(self) -> str:
         states = self.account_states()
-        lines = ["🚦 Лимиты пересылок (в сутки, по аккаунтам):"]
+        lines = ["🚦 Лимиты пересылок (по аккаунтам):"]
         for state in states:
             limit = state["max_per_day"]
-            sent = state["forwarded_today"]
+            sent = state["forwarded_window"]
             if limit:
                 left = max(0, limit - sent)
                 note = f"{sent}/{limit} · осталось {left}"
+                if state["forwarded_today"] != sent:
+                    note += f" (всего сегодня {state['forwarded_today']}, обнулений {state['resets_today']})"
                 if left == 0:
                     note += " — лимит выбран, находки встают в очередь (/queue)"
             else:
                 note = f"{sent} · лимит не задан (∞)"
             lines.append(f"  {state['name']}: {note} · в очереди {state['queue']}")
-        lines.append("Лимит обнулится в местную полночь, добор очереди пойдёт автоматически.")
+        lines.append("Лимит обнулится в местную полночь, добор очереди пойдёт автоматически. "
+                     "Раньше срока — /boost (пробить лимит ещё на целый лимит).")
         return "\n".join(lines)
+
+    def cmd_reserve(self, days: str = "") -> str:
+        """Запас до лимита по дням и аккаунтам: сколько сообщений не хватило до лимита к концу суток."""
+        parsed = self._parse_int(days, default=7, low=1, high=30)
+        limits = {state["name"]: int(state["max_per_day"] or 0) for state in self.account_states()}
+        rows = self.store.account_daily(parsed)
+        if not rows:
+            return "Пересылок ещё не было — считать запас не по чему."
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
+        by_day: dict[str, list[dict]] = {}
+        for row in rows:
+            by_day.setdefault(row["day"], []).append(row)
+        lines = [f"📉 Запас до лимита по дням (последние {len(by_day)} дн.)",
+                 "«Свободно» — сколько сообщений не хватило до лимита к концу суток: чем больше, тем",
+                 "больше места для новых чатов. «Лимит» — дошли до потолка, часть находок ждала в очереди."]
+        free_sum: dict[str, list[int]] = {}
+        full_days: dict[str, int] = {}
+        for day, items in by_day.items():
+            lines += ["", f"{day[8:10]}.{day[5:7]}" + (" (сутки ещё идут)" if day == today else "")]
+            for item in items:
+                name, sent, limit = item["account"], item["sent"], limits.get(item["account"], 0)
+                if not limit:
+                    lines.append(f"  {name}: отправлено {sent}" + ("" if name != "—" else " (аккаунт не записан)"))
+                    continue
+                free = max(0, limit - sent)
+                mark = "лимит" if sent >= limit else f"свободно {free}"
+                extra = f", сгорело из очереди {item['expired']}" if item["expired"] else ""
+                lines.append(f"  {name}: {sent} из {limit} · {mark}{extra}")
+                if day != today:
+                    free_sum.setdefault(name, []).append(free)
+                    full_days[name] = full_days.get(name, 0) + (1 if sent >= limit else 0)
+        if free_sum:
+            lines += ["", "Итого за законченные сутки:"]
+            for name, frees in free_sum.items():
+                avg = sum(frees) // len(frees)
+                lines.append(f"  {name}: в среднем свободно {avg} из {limits.get(name)}, "
+                             f"лимит выбран {full_days.get(name, 0)} из {len(frees)} дн.")
+        lines += ["", "Сутки считаются так же, как лимит: с местной полуночи (в облаке — по Москве)."]
+        return truncate("\n".join(lines), self.message_limit, hint="/reserve <дней>")
+
+    def cmd_boost(self, account: str = "") -> Answer:
+        """Пробить дневной лимит: счётчик отправок аккаунта обнуляется, очередь идёт дальше.
+
+        Обнуление вступает в силу в ближайшем проходе (команды разбираются в начале прохода,
+        до создания пересылки). Это не «магия»: Telegram сам ограничивает отправку, поэтому
+        каждое обнуление — повышенный риск ограничений аккаунта (PEER_FLOOD)."""
+        want = (account or "").strip().lower()
+        views = [view for view in self.known_accounts() if want in ("", "all", "все", view.name.lower())]
+        if not views:
+            names = ", ".join(view.name for view in self.known_accounts())
+            return Answer(f"Нет аккаунта «{account}». Есть: {names}. Без имени — все аккаунты: /boost",
+                          keyboard=True)
+        lines = ["🔓 Лимит пересылок пробит:"]
+        for view in views:
+            before = self.store.forwarded_window(view.name)
+            queue = self.store.deferred_count(view.name)
+            count = self.store.reset_limit(view.name)
+            lines.append(f"  {view.name}: счётчик {before}"
+                         + (f"/{view.max_per_day}" if view.max_per_day else "")
+                         + f" → 0, в очереди {queue}, обнулений сегодня {count}")
+            if count >= 3:
+                lines.append(f"    ⚠️ {count}-е обнуление за сутки: Telegram может ограничить аккаунт "
+                             f"(PEER_FLOOD) — при ошибке радар сам остановит отправку")
+        lines.append("Заработает в ближайшем проходе (до 10 минут): очередь пойдёт первой, "
+                     "потом свежие находки. Обычный сброс в полночь тоже сработает.")
+        broken = [name for name, _login in self.broken_logins() if not want or want in ("all", "все", name.lower())]
+        if broken:
+            lines.append(f"Внимание: аккаунт {', '.join(broken)} не вошёл в Telegram — его очередь не уйдёт (/accounts).")
+        return Answer("\n".join(lines), keyboard=True)
 
     def cmd_why(self, target: str = "") -> str:
         """Почему сообщение взяли (или не взяли): разбор правил по сохранённой находке."""
@@ -1425,10 +1896,10 @@ class BotPanel:
             return texts
         for state in self.account_states():
             limit = state["max_per_day"]
-            if limit and state["forwarded_today"] >= limit:
+            if limit and state["forwarded_window"] >= limit:
                 texts.append(f"⚠️ {state['name']}: дневной лимит пересылок выбран "
-                             f"({state['forwarded_today']}/{limit}), находки продолжают приходить — "
-                             f"в очереди {state['queue']} (/queue). Добор пойдёт после полуночи.")
+                             f"({state['forwarded_window']}/{limit}), находки продолжают приходить — "
+                             f"в очереди {state['queue']} (/queue). Добор пойдёт после полуночи или по /boost.")
         return texts
 
     def queue_alert(self) -> str:

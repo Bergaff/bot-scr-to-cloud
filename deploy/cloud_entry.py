@@ -50,6 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from r2_state import (KEY_DB, R2Client, R2Error, checkpoint_db,  # noqa: E402
                       missing_sessions, restore_state, save_state, session_key)
+import session_sync  # noqa: E402
 
 # БЕЗ «--catchup 0»: флаг перекрывает catchup у каждого чата, а в разовом проходе
 # (--once) другого чтения нет — радар прочитал бы ноль сообщений и промолчал.
@@ -108,6 +109,22 @@ def allowed_run_args(args: str) -> tuple[bool, str]:
     return True, ""
 
 
+def skip_if_recent(last: dict, min_gap: str, now: datetime | None = None) -> float | None:
+    """Сколько минут назад закончился последний проход, если это меньше min_gap (тогда запасной запуск не нужен).
+    None — запускать: параметр не задан/кривой, проходов ещё не было или они давно."""
+    try:
+        gap = float(min_gap)
+        finished = datetime.fromisoformat(str((last or {}).get("finished_at")))
+    except (TypeError, ValueError):
+        return None
+    if gap <= 0:
+        return None
+    if finished.tzinfo is None:
+        finished = finished.replace(tzinfo=timezone.utc)
+    age = ((now or datetime.now(timezone.utc)) - finished).total_seconds() / 60
+    return age if 0 <= age < gap else None
+
+
 class RadarRunner:
     """Один проход радара: состояние из R2 -> monitor.py -> состояние обратно в R2."""
 
@@ -115,6 +132,9 @@ class RadarRunner:
                  args: str = DEFAULT_ARGS, python: str | None = None,
                  timeout: float = DEFAULT_TIMEOUT, sessions: tuple[str, ...] = ("monitor_session",),
                  db_name: str = "hits.sqlite3", metrics_name: str = "metrics.csv",
+                 session_urls: dict | None = None, fetcher=None,
+                 session_folder: str = "", session_files: dict | None = None, api_key: str = "",
+                 env: dict | None = None,
                  runner=subprocess.run, log=print):
         self.workdir = Path(workdir).resolve()
         self.client = client
@@ -124,6 +144,12 @@ class RadarRunner:
         self.sessions = tuple(sessions or ("monitor_session",))
         self.db_name = db_name
         self.metrics_name = metrics_name
+        self.session_urls = dict(session_urls or {})
+        self.session_folder = str(session_folder or "").strip()
+        self.session_files = dict(session_files or {})
+        self.api_key = str(api_key or "").strip()
+        self.env = dict(env) if env else None      # чтобы подобрать ссылки для аккаунтов, найденных в конфиге
+        self._fetcher = fetcher or session_sync.fetch
         self._runner = runner
         self._log = log
         self.lock = threading.Lock()
@@ -146,6 +172,54 @@ class RadarRunner:
                           log_file=str(self.log_path) if with_log and self.log_path.exists() else None,
                           log=self._log)
 
+    def discover_sessions(self, restored: dict) -> list[str]:
+        """Аккаунты из секции accounts в sources.yaml, которых нет в списке сессий: добавить в работу.
+
+        Чтобы завести ещё один аккаунт, не надо трогать TG_SESSION: достаточно записи в accounts
+        (и файла сессии в R2 либо ссылки на Диске). Файл из R2 подтягивается здесь же."""
+        try:
+            wanted = list(dict.fromkeys(session_sync.account_sessions(self.workdir).values()))
+        except Exception:                                # noqa: BLE001
+            return []
+        extra = [name for name in wanted if name and name not in self.sessions]
+        for name in extra:
+            self.sessions = self.sessions + (name,)
+            if self.client is not None:
+                try:
+                    status = self.client.download(session_key(name), self.workdir / f"{name}.session")
+                except Exception as exc:                 # noqa: BLE001
+                    status = f"error:{type(exc).__name__}"
+            else:
+                status = "missing"
+            restored.setdefault("sessions", {})[name] = status
+            self._log(f"[i] аккаунт из конфига: сессия {name}: {status}")
+        if extra and self.env is not None:
+            self.session_urls = session_sync.sources_from_env(self.env, self.sessions)
+        return extra
+
+    def sync_sessions(self) -> dict:
+        """Новые версии сессий по ссылкам (Google Диск): после R2, до проверки «файл есть».
+
+        Результат кладём рядом файлом session_sync.json: монитор перенесёт его в базу, и бот
+        покажет в /accounts, когда и какая версия сессии подгружена. Сбой Диска радар не роняет.
+        """
+        stale = self.workdir / session_sync.REPORT_NAME
+        if not self.session_urls and not self.session_folder:
+            if stale.exists():
+                stale.unlink()
+            return {}
+        try:
+            report = session_sync.sync_sessions(self.client, self.workdir, self.sessions,
+                                                self.session_urls, fetcher=self._fetcher,
+                                                log=self._log, folder=self.session_folder,
+                                                files=self.session_files, api_key=self.api_key)
+        except Exception as exc:                       # noqa: BLE001
+            self._log(f"[!] подгрузка сессий по ссылкам не удалась: {type(exc).__name__}: {exc}")
+            report = {name: {"status": "error", "detail": f"{type(exc).__name__}"}
+                      for name in (self.sessions if self.session_folder else self.session_urls)}
+        session_sync.write_report(self.workdir, report)
+        return report
+
     def missing_session_files(self) -> list[str]:
         """Каких файлов сессии нет на диске — с ними запускать радар нельзя."""
         return [name for name in self.sessions
@@ -155,6 +229,32 @@ class RadarRunner:
 
     def command(self) -> list[str]:
         return [self.python, "monitor.py", *shlex.split(self.args)]
+
+    LAST_PASS_KEY = "state/last_pass.json"
+
+    def remember_pass(self, result: dict) -> None:
+        """Время последнего прохода — в R2: контейнер засыпает после прохода, память `last` пропадает, а запасной
+        cron без этой метки запускал бы второй полный проход на каждом тике."""
+        if self.client is None or not result.get("finished_at"):
+            return
+        try:
+            self.client.put_object(self.LAST_PASS_KEY, json.dumps({"finished_at": result["finished_at"]}).encode(),
+                                   "application/json")
+        except Exception as exc:                        # noqa: BLE001 - метка не должна ронять проход
+            self._log(f"[!] метку последнего прохода в R2 записать не вышло: {type(exc).__name__}: {exc}")
+
+    def last_pass_info(self) -> dict:
+        """Итог последнего прохода: из памяти, а после сна контейнера — по метке из R2."""
+        if (self.last or {}).get("finished_at") or self.client is None:
+            return self.last
+        try:
+            raw = self.client.get_object(self.LAST_PASS_KEY)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            if isinstance(data, dict) and data.get("finished_at"):
+                return {"finished_at": data["finished_at"]}
+        except Exception:                               # noqa: BLE001 - нет метки: считаем, что проходов не было
+            pass
+        return self.last
 
     def run_pass(self) -> dict:
         """Полный цикл прохода. Повторный вызов во время прохода — отказ (409 снаружи)."""
@@ -174,18 +274,31 @@ class RadarRunner:
             self.lock.release()      # без этого второй проход в том же контейнере не запустился бы
         result["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.last = result
+        self.remember_pass(result)
         return result
 
     def _run_pass_locked(self, started: float) -> dict:
         restored = self.restore()
+        self.discover_sessions(restored)
+        synced = self.sync_sessions()
+        if synced:
+            restored = dict(restored, session_sync={n: v.get("status") for n, v in synced.items()})
         missing = self.missing_session_files()
+        # Часть аккаунтов без файла сессии — не повод останавливать остальные: монитор пропустит их
+        # сам и пришлёт в бот, чего не хватает. Стоим только когда нет НИ ОДНОЙ сессии.
+        if missing and len(missing) < len(self.sessions):
+            self._log(f"[!] нет файла сессии: {', '.join(missing)} — эти аккаунты пропущены, остальные работают")
+            restored = dict(restored, missing_sessions=list(missing))
+            missing = []
         if missing:
             names = ", ".join(missing)
             return {
                 "ok": False, "restored": restored, "seconds": round(time.time() - started, 1),
                 "error": f"нет файла сессии: {names}",
-                "hint": ("Войди в Telegram на своей машине (start.bat --login) и загрузи файл "
-                         "в R2, например:\n  npx wrangler r2 object put "
+                "hint": ("Проще всего: положи файл сессии на Google Диск (доступ «у кого есть "
+                         f"ссылка») и задай секрет SESSION_URL_{session_sync.norm_name(missing[0])} "
+                         "со ссылкой (или SESSION_DRIVE_URL — ссылка на папку) — радар заберёт его сам (DEPLOY.md). Либо войди в Telegram на "
+                         "своей машине (start.bat --login) и загрузи файл в R2, например:\n  npx wrangler r2 object put "
                          f"<бакет>/sessions/{missing[0]}.session --file {missing[0]}.session "
                          "--remote\nБез сессии радар начал бы спрашивать телефон и код, а ввода "
                          "в контейнере нет."),
@@ -206,7 +319,13 @@ class RadarRunner:
             self._write_log(body + f"\n[!] оборван по таймауту {self.timeout:g} с — что не "
                                    f"успело, дойдёт в следующий проход (порядок чатов "
                                    f"случайный, поэтому не застаиваются)")
+            # Процесс убит, но всё, что он успел сделать, уже лежит в базе (sqlite пишет
+            # построчно и переживает kill). Это обязательно вернуть в R2: иначе следующий
+            # проход начнёт со старой базы и заново прочтёт те же чаты, заново перешлёт те же
+            # находки и заново возьмёт ту же очередь — и так по кругу, пока таймаут повторяется.
+            saved = self.save()
             return {"ok": False, "error": f"таймаут прохода ({self.timeout:g} с)",
+                    "timeout": True, "saved": saved,
                     "seconds": round(time.time() - started, 1), "restored": restored,
                     "hint": "уменьши число чатов или увеличь RADAR_TIMEOUT; лог сохранён",
                     "log_tail": self.read_log(2000)}
@@ -226,7 +345,7 @@ class RadarRunner:
     def environment(self) -> dict:
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
-        env.setdefault("TZ", "UTC")
+        env.setdefault("TZ", "MSK-3")        # Москва (UTC+3, без перевода часов); POSIX-запись не требует tzdata
         return env
 
     def _write_log(self, text: str) -> None:
@@ -596,6 +715,13 @@ class Handler(BaseHTTPRequestHandler):
         # диагностику чатов или один проход втихую — не пересобирая контейнер.
         extra = self._query().get("args", [""])[0].strip()
         runner = self.runner
+        # Запасной cron: не запускать проход, если свежий уже был (min_gap — минуты).
+        gap = skip_if_recent(self.runner.last_pass_info(), self._query().get("min_gap", [""])[0])
+        if gap is not None:
+            self._send(200, json.dumps({"ok": True, "skipped": True, "last_finished_at": self.runner.last.get("finished_at"),
+                                        "note": f"последний проход был {gap:.0f} мин назад — запасной запуск не нужен"},
+                                       ensure_ascii=False), "application/json; charset=utf-8")
+            return
         if extra:
             ok, why = allowed_run_args(extra)
             if not ok:
@@ -668,6 +794,11 @@ def build_runner(env: dict | None = None) -> RadarRunner:
         timeout=float(env.get("RADAR_TIMEOUT") or DEFAULT_TIMEOUT), sessions=sessions,
         db_name=env.get("RADAR_DB", "hits.sqlite3"),
         metrics_name=env.get("RADAR_METRICS_CSV", "metrics.csv"),
+        session_urls=session_sync.sources_from_env(env, sessions),
+        session_folder=env.get("SESSION_DRIVE_URL", ""),
+        session_files=session_sync.file_names_from_env(env),
+        api_key=env.get("GOOGLE_API_KEY", ""),
+        env={k: v for k, v in env.items() if k.startswith(("SESSION_", "GOOGLE_"))},
     )
 
 
