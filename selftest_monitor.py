@@ -3056,6 +3056,7 @@ async def main() -> None:
                    "ждёт очереди" in health_txt and "бан в чате" in health_txt and "@a" in health_txt, health_txt))
     sent_night = await monitor_module.check_reading_stalled(rd_service, rd_store, "second", hour=5)
     sent_day = await monitor_module.check_reading_stalled(rd_service, rd_store, "second", hour=12)
+    sent_repeat = await monitor_module.check_reading_stalled(rd_service, rd_store, "second", hour=12)
     checks.append(("чтение: здоровье прохода записано (доступно 2 из 3, 2 сбоя FrozenMethodInvalidError)",
                    health["resolved"] == 2 and health["unresolved"] == 1 and health["failed"] == 2
                    and health["kinds"] == {"FrozenMethodInvalidError": 2}, str(health)))
@@ -3063,6 +3064,9 @@ async def main() -> None:
                    not sent_night and sent_day and "не прочитал ни одного" in rd_service.sent[0][1]
                    and "FrozenMethodInvalidError ×2" in rd_service.sent[0][1] and "/chats" in rd_service.sent[0][1],
                    str(rd_service.sent)[:160]))
+    checks.append(("чтение: одинаковая тревога не повторяется в тот же день",
+                   not sent_repeat and len(rd_service.sent) == 1,
+                   f"повтор отправлен: {sent_repeat}, сообщений: {len(rd_service.sent)}"))
     rd_store.log_heartbeat("pulse", account="second", detail="прочитано 1, найдено 0")
     from bot_panel import AccountView as _AV2, BotPanel as _BP2
     rd_panel = _BP2(rd_store, transport=object(), accounts=[_AV2(name="second", max_per_day=180)])

@@ -3062,21 +3062,26 @@ def read_health_text(health: dict, today: int, average: float) -> str:
 
 
 async def check_reading_stalled(service, store, account_name: str, hour: int | None = None) -> bool:
-    """Тревога в бот: аккаунт вошёл, но ничего не читает (раз в сутки на аккаунт)."""
+    """Тревога в бот: аккаунт вошёл, но ничего не читает (не чаще раза в сутки на аккаунт)."""
     today, average = store.account_reads(account_name)
     hour = datetime.now().astimezone().hour if hour is None else hour
     if not reading_stalled(today, average, hour):
         return False
     health = _state_json(store, f"account:{account_name}:reads")
     day = datetime.now().astimezone().strftime("%Y-%m-%d")
-    await service.send(
+    marker = f"read_stalled_sent:{account_name}:{day}"
+    if store.bot_state_get(marker):
+        return False
+    sent = await service.send(
         f"⚠️ Аккаунт «{account_name}» на связи, но сегодня не прочитал ни одного нового сообщения: "
         f"{read_health_text(health, today, average)}.\n"
         "Так бывает, если аккаунт новый и не состоит в чатах, Telegram ограничил (заморозил) его или чаты "
         "стали недоступны. Что смотреть: /chats (статус каждого чата), /security (кто ещё в аккаунте), "
         "в Telegram — Настройки → Устройства и сообщения от @Telegram/@SpamBot.",
-        key=f"read_stalled:{account_name}:{day}", force=True)
-    return True
+        key=f"read_stalled:{account_name}:{day}")
+    if sent:
+        store.bot_state_set(marker, "sent")
+    return sent
 
 
 def record_account_me(store, account_name: str, me) -> None:
