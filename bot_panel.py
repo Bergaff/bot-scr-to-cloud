@@ -55,6 +55,7 @@ SESSION_FATAL_KINDS = ("AuthKeyDuplicatedError", "PhoneNumberBannedError", "Sess
 HELP_LINES = [
     ("status", "общий статус: режим, аптайм, аккаунты, находки, очередь, ошибки"),
     ("accounts", "по каждому аккаунту: Telegram-id, вошёл ли, пульс, счётчик/лимит, ошибки"),
+    ("retrychat аккаунт чат", "снять остановку после 5 неудач для одного чата"),
     ("chats [аккаунт]", "к каким чатам привязан каждый аккаунт: название, Telegram-id, статус; длинный список — полным .txt файлом"),
     ("protected", "чаты с запретом пересылки и копирования среди подписок аккаунтов"),
     ("stats [N]", "статистика за N дней (по умолчанию 7)"),
@@ -88,7 +89,7 @@ KEYBOARD_COMMANDS = {"help", "start", "queue", "limits", "boost"}
 
 CHAT_STATUS_FALLBACK = {"deferred": "вступление отложено", "pending": "ждёт одобрения админа",
                         "requested": "заявка подана, ждёт одобрения админа",
-                        "gave_up": "заявки не принимают — вступи вручную с другого аккаунта",
+                        "gave_up": "5 неудач, остановлено до /retrychat",
                         "not_member": "аккаунт не в чате", "error": "ошибка",
                         "no_login": "аккаунт не вошёл"}
 
@@ -1082,7 +1083,7 @@ class BotPanel:
         unresolved = health.get("unresolved_by_status") or {}
         if unresolved:
             short = {"deferred": "отложены до следующих проходов", "error": "не разрешились (ошибка)", "pending": "заявка ждёт админа",
-                     "requested": "заявка подана", "gave_up": "заявки не принимают", "not_member": "аккаунт не в чате",
+                     "requested": "заявка подана", "gave_up": "5 неудач, остановлено", "not_member": "аккаунт не в чате",
                      "no_login": "аккаунт не вошёл"}
             line += "\n   🧩 не в работе: " + ", ".join(f"{n} — {short.get(c, c)}" for c, n in
                                                        sorted(unresolved.items(), key=lambda kv: -kv[1]))
@@ -1145,6 +1146,15 @@ class BotPanel:
             pieces.append(f"ошибок за сутки {errors}")
         return "   " + " · ".join(pieces)
 
+    def cmd_retrychat(self, *args):
+        from core_telegram import reset_chat
+        if len(args) != 2:
+            return "Формат: /retrychat third @имя_чата или /retrychat third https://t.me/+ссылка"
+        account, target = args
+        if not reset_chat(self.store, account, target):
+            return "Нет такой остановки. Скопируй имя аккаунта и адрес чата из уведомления."
+        return f"Счётчик сброшен. [{account}] {target} проверим при следующем обходе."
+
     def cmd_chats(self, account: str = "") -> str | Answer:
         """Какой аккаунт к каким чатам привязан: название, Telegram-id чата и статус."""
         want = (account or "").strip().lower()
@@ -1196,6 +1206,8 @@ class BotPanel:
                     + (f" · {chat_id}" if chat_id else " · id н/д")
                 if status != "ok":
                     row += f" — {item.get('note') or CHAT_STATUS_FALLBACK.get(status, status)}"
+                if status == "gave_up":
+                    row += f"\n    /retrychat {view.name} {item.get('target')}"
                 lines.append(row)
             if data.get("ts"):
                 lines.append(f"  обновлено {local_stamp(data['ts'])}")

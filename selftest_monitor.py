@@ -860,8 +860,8 @@ async def main() -> None:
         _age_memo(req_store, "fifth", req_target)          # «прошли сутки»
     gave_text = rep_[req_target][1]
     checks.append(("после 5 поданных заявок радар больше не подаёт: 5 попыток, дальше «отказ» без запросов к Telegram",
-                   len(req_client.imports) == _LIM and req_codes[:_LIM] == ["requested"] * _LIM
-                   and req_codes[_LIM:] == ["gave_up", "gave_up"], str(req_codes)))
+                   len(req_client.imports) == _LIM and req_codes[:_LIM-1] == ["requested"] * (_LIM-1)
+                   and req_codes[_LIM-1:] == ["gave_up"] * 3, str(req_codes)))
     checks.append(("в отказе — ссылка для ручного вступления и «5 раз»",
                    "https://t.me/+REQUEST01" in gave_text and "5 раз" in gave_text, gave_text[:90]))
     spoken_g: list[str] = []
@@ -879,10 +879,12 @@ async def main() -> None:
                                         {req_target: ("gave_up", gave_text)})
     checks.append(("в бот уходит одно сообщение «не принимают заявки, вступи вручную» со ссылкой",
                    len(spoken_g) == 1 and "вступи вручную" in spoken_g[0].lower() and "REQUEST01" in spoken_g[0], str(spoken_g)[:120]))
+    from core_telegram import reset_chat
+    assert reset_chat(req_store, "fifth", req_target)
     member_req = RequestClient(member=True)
     mem_rep: dict = {}
     await resolve_targets(member_req, [req_target], Paced(0), auto_join=True, report=mem_rep, memory=req_store, account="fifth")
-    checks.append(("пользователь вступил сам — отказ снимается, чат читается, заявок не подаём",
+    checks.append(("пользователь вступил сам и снял остановку, чат читается, заявок не подаём",
                    mem_rep[req_target][0] == "ok" and not member_req.imports
                    and not req_store.bot_state_get(_mkey("fifth", req_target)), str(mem_rep)))
     # публичный чат с заявкой: то же самое

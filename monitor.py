@@ -34,11 +34,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, JOIN_REQUEST_LIMIT, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
                            build_notifier, call, diff_authorizations, fetch_authorizations,
                            fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
                            join_snapshot, reading_stalled, sessions_summary,
-                           session_file_info, take_gave_up, take_join_failures, _manual_link,
+                           session_file_info, stopped_chat, record_access_read, take_gave_up, take_join_failures,
                            collect_topics, display_name, format_hit, hidden_author_reason,
                            invite_hash, load_dotenv, make_client, message_link, peer_id,
                            resolve_targets, topic_of, topic_title_of)
@@ -1530,6 +1530,8 @@ class Monitor:
             target = next((s.target for s in self.sources if self.chat_key(s) == chat_key), None)
             if target is None:
                 return None                      # источник убрали из конфига
+            if stopped_chat(self.store, self.account, target):
+                return FETCH_FAILED
             try:
                 entity = await call(lambda t=target: self.client.get_entity(t), self.paced,
                                     label=f"get_entity({target})")
@@ -1824,7 +1826,11 @@ class Monitor:
                 except Exception as exc:
                     print(f"[!] catch-up {source.target}, тема {topic}: {exc}", file=sys.stderr)
                     self.read_failures.append((source.target, type(exc).__name__))
+                    if not topic and self.account:
+                        record_access_read(self.store, self.account, source.target, exc)
                     continue
+                if not topic and self.account:
+                    record_access_read(self.store, self.account, source.target)
                 fresh_part = [m for m in part or [] if m.id > last]
                 messages.extend(fresh_part)
                 if incremental and fresh_part:
@@ -2366,9 +2372,9 @@ async def announce_joins(service, account_name: str, sources, resolved: dict, re
                                key=f"join_request:{account_name}:{target}", force=True)
         elif code == "gave_up":
             if target in new_gave_up:        # только в момент отказа; дальше чат молча ждёт ручного вступления
-                await service.send(f"🛑 Аккаунт «{account_name}»: в «{label}» не принимают заявки (подано "
-                                   f"{JOIN_REQUEST_LIMIT} раз). Больше не подаю. Вступи вручную с другого "
-                                   f"аккаунта: {_manual_link(target)}",
+                await service.send(f"🛑 [{account_name}] «{label}» — {note}\n"
+                                   f"Проверь чат или вступи вручную. Вернуть в работу:\n"
+                                   f"/retrychat {account_name} {target}",
                                    key=f"join_gaveup:{account_name}:{target}", force=True)
         elif code == "error" and note.startswith("вступил недавно"):
             if failures and target in failures:
@@ -2451,7 +2457,7 @@ async def connect_client(client, account: AccountConfig, args) -> None:
 # Ключи: account:<имя>:me / :login / :chats / :session — значения JSON.
 
 CHAT_STATUS_TEXT = {"ok": "читается", "deferred": "вступление отложено", "pending": "ждёт одобрения админа",
-                    "gave_up": "заявки не принимают, нужно вступить вручную",
+                    "gave_up": "попытки остановлены до /retrychat",
                     "not_member": "аккаунт не в чате", "error": "ошибка", "no_login": "аккаунт не вошёл"}
 
 
@@ -3083,14 +3089,14 @@ JOIN_STATUS_TEXT = {
     "deferred": "вступление ждёт очереди (не больше 3 вступлений за проход)",
     "requested": "заявка подана, ждёт админа",
     "pending": "заявка подана, ждёт админа",
-    "gave_up": "заявки не принимают (подано 5 раз) — нужно вступить вручную с другого аккаунта",
+    "gave_up": "5 неудач, попытки остановлены до /retrychat",
     "not_member": "аккаунт не состоит в чате",
     "error": "вступить не вышло (причина — в /chats)",
 }
 
 
 _CHAT_CODE_SHORT = {"deferred": "отложены (дойдут в следующие проходы)", "error": "не разрешились (ошибка)",
-                    "pending": "заявка ждёт админа", "requested": "заявка подана", "gave_up": "заявки не принимают",
+                    "pending": "заявка ждёт админа", "requested": "заявка подана", "gave_up": "5 неудач, остановлено",
                     "not_member": "аккаунт не в чате", "no_login": "аккаунт не вошёл"}
 
 
@@ -4041,7 +4047,7 @@ async def async_main(args) -> None:
             who = f"[{acc.name}] " if len(accounts) > 1 else ""
             print(f"[+] {who}вошли как {display_name(me)} (id={me.id})", file=sys.stderr)
             resolved = await resolve_targets(client, [x.target for x in acc_sources], paced,
-                                            auto_join=args.auto_join)
+                                            auto_join=args.auto_join, memory=store, account=acc.name)
             for source in acc_sources:
                 entity = resolved.get(source.target)
                 if entity is None:
@@ -4452,6 +4458,13 @@ async def async_main(args) -> None:
                 await monitor.flush_deferred()        # сначала отдаём то, что не влезло в лимит раньше
                 read_started = time.monotonic()
                 await monitor.catch_up(list(monitor.meta.values()))
+                read_stops = take_gave_up(acc.name)
+                for target, reason in read_stops.items():
+                    chat_report[target] = ("gave_up", reason)
+                    await service.send(f"🛑 [{acc.name}] {reason}\nВернуть: /retrychat {acc.name} {target}",
+                                       key=f"join_gaveup:{acc.name}:{target}", force=True)
+                if read_stops:
+                    record_account_chats(store, acc.name, monitor.sources, resolved, chat_report)
                 monitor.flush_stats()
                 timing = {"setup_s": round(setup_s), "read_s": round(time.monotonic() - read_started),
                           "slept_s": round(getattr(monitor.paced, "slept", 0.0)),
