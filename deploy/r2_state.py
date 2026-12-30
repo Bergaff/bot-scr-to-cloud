@@ -26,6 +26,7 @@ import hmac
 import os
 import re
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -167,19 +168,38 @@ class R2Client:
         return f"{self.endpoint}/{self.bucket}/{key}"
 
     def _call(self, method: str, key: str, data: bytes | None = None,
-              extra_headers: dict | None = None) -> tuple[int, dict, bytes]:
+              extra_headers: dict | None = None, *, target: Path | None = None,
+              upload=None, sha256=None) -> tuple[int, dict, bytes]:
         payload = data or b""
-        payload_hash = hashlib.sha256(payload).hexdigest()
+        payload_hash = sha256 or hashlib.sha256(payload).hexdigest()
         headers = dict(extra_headers or {})
-        if data is not None:
+        if upload is not None:
+            headers["content-type"] = "application/octet-stream"
+            headers["content-length"] = str(os.fstat(upload.fileno()).st_size)
+        elif data is not None:
             headers.setdefault("content-type", "application/octet-stream")
             headers["content-length"] = str(len(payload))
         headers.update(signed_headers(method, self.url(key), headers, payload_hash,
                                       self.access_key_id, self.secret_access_key, self.region))
-        request = Request(self.url(key), data=(payload if data is not None else None),
+        request = Request(self.url(key), data=upload if upload is not None else data,
                           headers=headers, method=method.upper())
         try:
             with self._opener(request, timeout=self.timeout) as response:
+                if target is not None and response.status == 200:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+                        tmp = Path(out.name)
+                        try:
+                            while chunk := response.read(1024 * 1024):
+                                out.write(chunk)
+                            length = response.headers.get("Content-Length")
+                            if length is not None and out.tell() != int(length):
+                                raise R2Error(f"неполная загрузка {key}")
+                            out.close()
+                            tmp.replace(target)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                    return response.status, dict(response.headers), b""
                 return response.status, dict(response.headers), response.read()
         except HTTPError as exc:
             body = exc.read() if hasattr(exc, "read") else b""
@@ -217,25 +237,29 @@ class R2Client:
         source = Path(path)
         if not source.exists():
             return "missing"
-        data = source.read_bytes()
-        digest = hashlib.md5(data).hexdigest()
-        if skip_unchanged:
-            try:
-                if self.etag(key) == digest:
-                    return "skipped"
-            except (R2Error, URLError, OSError):
-                pass                      # не смогли проверить — просто загружаем
-        self.put_object(key, data)
+        with source.open("rb") as stream:
+            md5, sha = hashlib.md5(), hashlib.sha256()
+            while chunk := stream.read(1024 * 1024):
+                md5.update(chunk)
+                sha.update(chunk)
+            if skip_unchanged:
+                try:
+                    if self.etag(key) == md5.hexdigest():
+                        return "skipped"
+                except (R2Error, URLError, OSError):
+                    pass
+            stream.seek(0)
+            status, _, body = self._call("PUT", key, upload=stream, sha256=sha.hexdigest())
+            if status not in (200, 201):
+                raise R2Error(f"PUT {key}: HTTP {status} {_explain(status, body)}")
         return "ok"
 
     def download(self, key: str, path: str | Path) -> str:
-        """Объект R2 -> файл. Возвращает «ok» или «missing»; ошибки сети — исключение."""
-        data = self.get_object(key)
-        if data is None:
+        status, _, body = self._call("GET", key, target=Path(path))
+        if status == 404:
             return "missing"
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        if status != 200:
+            raise R2Error(f"GET {key}: HTTP {status} {_explain(status, body)}")
         return "ok"
 
 

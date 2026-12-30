@@ -191,6 +191,29 @@ async def main() -> None:
     httpd, endpoint = start_fake_r2()
     client = make_client(endpoint)
 
+    # Несколько блоков + неполный хвост. При обрыве старый файл остаётся целым.
+    from io import BytesIO
+    target = WORKDIR / "stream.bin"
+    sample = b"abc" * 800001
+    target.write_bytes(sample)
+    assert client.upload(target, "test/stream.bin") == "ok"
+    target.write_bytes(b"old")
+    assert client.download("test/stream.bin", target) == "ok"
+    assert target.read_bytes() == sample
+    broken = BytesIO(b"short")
+    broken.status = 200
+    broken.headers = {"Content-Length": "50"}
+    interrupted = make_client(endpoint)
+    interrupted._opener = lambda *a, **kw: broken
+    try:
+        interrupted.download("test/stream.bin", target)
+    except R2Error:
+        assert target.read_bytes() == sample
+    else:
+        raise AssertionError("неполный объект заменил базу")
+    target.unlink()
+    del sample
+
     # -------------------------------------------- 1. подпись SigV4 (эталонный вектор AWS)
     section("1. Подпись AWS Signature V4")
     vector_url = "https://example.amazonaws.com/"
@@ -458,7 +481,7 @@ async def main() -> None:
     served = cloud_entry.RadarRunner(workdir=bare, client=client, runner=fake_run,
                                      sessions=("monitor_session",), log=quiet)
     served_token = "secret-token-123"
-    server = cloud_entry.serve(served, token=served_token, port=0, bootstrap=False)
+    server = cloud_entry.serve(served, token=served_token, port=0)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
         status, body = http_call(f"{base}/healthz")
@@ -489,7 +512,7 @@ async def main() -> None:
                        bool(marker.get("finished_at")), str(marker)))
         woke = cloud_entry.RadarRunner(workdir=bare, client=client, runner=fake_run,
                                        sessions=("monitor_session",), log=quiet)
-        woke_server = cloud_entry.serve(woke, token=served_token, port=0, bootstrap=False)
+        woke_server = cloud_entry.serve(woke, token=served_token, port=0)
         try:
             status, body = http_call(f"http://127.0.0.1:{woke_server.server_address[1]}/run?min_gap=8",
                                      method="POST", token=served_token)
@@ -532,7 +555,7 @@ async def main() -> None:
                    and cloud_entry.token_warning("abc-123_XY") == "",
                    "предупреждение для не-ASCII, тишина для ASCII"))
 
-    cyr = cloud_entry.serve(served, token="секрет-токен", port=0, bootstrap=False)
+    cyr = cloud_entry.serve(served, token="секрет-токен", port=0)
     cyr_base = f"http://127.0.0.1:{cyr.server_address[1]}"
     try:
         # токен с кириллицей приходит через ?token= — заголовком его передать нельзя вовсе
@@ -546,7 +569,7 @@ async def main() -> None:
         cyr.server_close()
 
     open_server = cloud_entry.serve(cloud_entry.RadarRunner(workdir=bare, log=quiet),
-                                    token="", port=0, bootstrap=False)
+                                    token="", port=0)
     open_base = f"http://127.0.0.1:{open_server.server_address[1]}"
     try:
         status, _body = http_call(f"{open_base}/status")

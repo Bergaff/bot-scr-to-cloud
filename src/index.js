@@ -18,6 +18,7 @@
  * или через `npx wrangler secret put <ИМЯ>`; список — в DEPLOY.md.
  */
 import { Container, getContainer } from '@cloudflare/containers';
+import { guardedPass } from './schedule.js';
 
 /** Один и тот же экземпляр контейнера на весь радар: состояние (сессия, база) одно. */
 const CONTAINER_ID = 'radar-main';
@@ -148,7 +149,7 @@ async function runPass(env, minGapMin = 0) {
 	console.log(text.slice(0, 3000));
 	await sleepAfterPass(container, response.status, text);
 	return new Response(text, {
-		status: response.status,
+		status: passIsBusy(response.status, text) ? 409 : response.status,
 		headers: { 'content-type': 'application/json; charset=utf-8' },
 	});
 }
@@ -165,8 +166,7 @@ async function proxy(env, path) {
 		'/status': 'application/json; charset=utf-8',
 		'/metrics.csv': 'text/csv; charset=utf-8',
 	};
-	const body = await response.text();
-	return new Response(body, {
+	return new Response(response.body, {
 		status: response.status,
 		headers: { 'content-type': types[path] ?? 'text/plain; charset=utf-8' },
 	});
@@ -221,7 +221,7 @@ export default {
 		// не доставил основной тик: он запускает проход, только если последний был больше BACKUP_GAP_MIN назад.
 		const backup = event?.cron === BACKUP_CRON;
 		try {
-			await runPass(env, backup ? BACKUP_GAP_MIN : 0);
+			await guardedPass(env, backup ? BACKUP_GAP_MIN : 0, runPass);
 		} catch (error) {
 			// Aлерт уйдёт и в Telegram (бот-панель следит за пульсом), но лог cron тоже важен.
 			console.error('[radar] проход по расписанию не удался:', error?.message ?? error);
@@ -248,7 +248,7 @@ export default {
 			if (path === '/run') {
 				if (request.method !== 'POST') return text('/run принимает только POST\n', 405);
 				if (!radarOn(env)) return text(`${OFF_NOTE}\n`, 200);
-				return await runPass(env);
+				return await guardedPass(env, 0, () => runPass(env), true);
 			}
 			if (path === '/restart') {
 				// Переменные окружения передаются контейнеру при старте: после смены секретов

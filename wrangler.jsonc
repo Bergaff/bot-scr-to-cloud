@@ -48,6 +48,7 @@
 
 	// Контейнер — это Durable Object, поэтому нужны привязка и миграция.
 	// Важно: именно new_sqlite_classes, а не new_classes.
+	"r2_buckets": [{ "binding": "RADAR_STATE", "bucket_name": "radar-state" }],
 	"durable_objects": {
 		"bindings": [{ "class_name": "RadarContainer", "name": "RADAR" }]
 	},

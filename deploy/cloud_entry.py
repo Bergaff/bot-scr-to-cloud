@@ -38,6 +38,7 @@ import re
 import copy
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -48,7 +49,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from r2_state import (KEY_DB, R2Client, R2Error, checkpoint_db,  # noqa: E402
+from r2_state import (KEY_DB, KEY_METRICS, R2Client, R2Error, checkpoint_db,  # noqa: E402
                       missing_sessions, restore_state, save_state, session_key)
 import session_sync  # noqa: E402
 
@@ -271,14 +272,24 @@ class RadarRunner:
                 "hint": "смотри /log и логи контейнера в дашборде Cloudflare",
             }
         finally:
+            self._memory("конец прохода")
             self.lock.release()      # без этого второй проход в том же контейнере не запустился бы
         result["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.last = result
         self.remember_pass(result)
         return result
 
+    def _memory(self, stage):
+        try:
+            used = int(Path("/sys/fs/cgroup/memory.current").read_text())
+            self._log(f"[ram] {stage}: {used / 1048576:.1f} MiB")
+        except (OSError, ValueError):
+            pass
+
     def _run_pass_locked(self, started: float) -> dict:
+        self._memory("до R2")
         restored = self.restore()
+        self._memory("после R2")
         self.discover_sessions(restored)
         synced = self.sync_sessions()
         if synced:
@@ -331,6 +342,7 @@ class RadarRunner:
                     "log_tail": self.read_log(2000)}
         output = (completed.stdout or "") + (completed.stderr or "")
         self._write_log(output)
+        self._memory("перед сохранением")
         saved = self.save()
         return {
             "ok": completed.returncode == 0,
@@ -408,6 +420,10 @@ class RadarRunner:
     def status(self) -> dict:
         db_path = self.workdir / self.db_name
         size_mb = round(db_path.stat().st_size / 1048576.0, 2) if db_path.exists() else None
+        if size_mb is None and self.client is not None:
+            meta = self.client.head_object(KEY_DB) or {}
+            if "content-length" in meta:
+                size_mb = round(int(meta["content-length"]) / 1048576, 2)
         return {
             "service": "telegram-radar (схема B, Cloudflare Containers)",
             "container_started_at": self.started_at,
@@ -668,6 +684,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._guard():
             return
+        if path in ("/usage", "/metrics.csv", "/sources-check", "/status"):
+            if not self.runner.lock.acquire(blocking=False):
+                self._send(409, "проход уже идёт")
+                return
+            try:
+                runner = self.runner
+                if runner.client and not runner.last.get("finished_at"):
+                    if path == "/metrics.csv":
+                        runner.client.download(KEY_METRICS, runner.workdir / runner.metrics_name)
+                    elif path == "/sources-check":
+                        runner.restore()
+                    elif path == "/usage":
+                        runner.client.download(KEY_DB, runner.workdir / runner.db_name)
+                self._diagnostic(path)
+            except (R2Error, OSError) as exc:
+                self._send(502, f"Ошибка диагностики: {type(exc).__name__}")
+            finally:
+                self.runner.lock.release()
+            return
+        self._diagnostic(path)
+
+    def _diagnostic(self, path):
         if path == "/status":
             self._send(200, json.dumps(self.runner.status(), ensure_ascii=False, indent=2),
                        "application/json; charset=utf-8")
@@ -682,16 +720,19 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/metrics.csv":
             target = self.runner.workdir / self.runner.metrics_name
             if target.exists():
-                self._send(200, target.read_bytes(), "text/csv; charset=utf-8")
+                with target.open("rb") as stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Length", str(target.stat().st_size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    shutil.copyfileobj(stream, self.wfile)
             else:
                 self._send(404, "metrics.csv ещё нет: нужен хотя бы один проход (/run)\n")
         elif path == "/log":
             text = self.runner.read_log()
             self._send(200 if text else 404, text or "лога ещё нет\n")
         elif path == "/sources-check":
-            if self.runner.lock.locked():
-                self._send(409, "проход уже идёт — запроси /sources-check после его окончания\n")
-                return
             self._send(200, self.runner.sources_check() + "\n")
         else:
             self._send(404, f"нет такого пути: {path}\n{INDEX_TEXT}")
@@ -803,7 +844,7 @@ def build_runner(env: dict | None = None) -> RadarRunner:
 
 
 def serve(runner: RadarRunner, token: str = "", port: int = DEFAULT_PORT,
-          host: str = "0.0.0.0", bootstrap: bool = True,
+          host: str = "0.0.0.0",
           background: bool = True) -> ThreadingHTTPServer:
     """Поднимает HTTP-сервер.
 
@@ -826,11 +867,6 @@ def serve(runner: RadarRunner, token: str = "", port: int = DEFAULT_PORT,
             except (ValueError, OSError):
                 pass                                    # не в главном потоке — пропускаем
 
-    if bootstrap and runner.client is not None:
-        # Состояние тянем в фоне: сервер должен ответить /healthz как можно раньше,
-        # иначе Worker не дождётся готовности контейнера.
-        threading.Thread(target=lambda: runner.restore(), daemon=True,
-                         name="r2-bootstrap").start()
     if background:
         threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()
         return httpd
