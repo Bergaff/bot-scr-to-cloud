@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import csv
 import hashlib
 import json
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS seen (
     chat_key TEXT NOT NULL,
     msg_id   INTEGER NOT NULL,
     PRIMARY KEY (chat_key, msg_id)
-);
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hits (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_key   TEXT, chat_title TEXT, chat_id TEXT, username TEXT,
@@ -1000,6 +1001,22 @@ class HitStore:
         columns = [c[0] for c in cursor.description]
         return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
+    def optimize_history(self, window_hours):
+        """Раз в сутки убираем только просроченные отпечатки, сохраняя seen и forwarded."""
+        now = datetime.now(timezone.utc)
+        if self.bot_state_get("db:maintenance") == now.date().isoformat():
+            return
+        cutoff = (now - timedelta(hours=max(720, window_hours))).isoformat(timespec="seconds")
+        with self.conn:
+            for table in ("text_seen", "text_seen_global"):
+                self.conn.execute(f"DELETE FROM {table} WHERE first_seen < ?", (cutoff,))
+        try:
+            sizes = self.conn.execute("SELECT name,pgsize FROM dbstat WHERE aggregate=TRUE ORDER BY pgsize DESC LIMIT 8")
+            self.bot_state_set("db:profile", ", ".join(f"{n}={b/1048576:.1f}" for n, b in sizes))
+        except sqlite3.Error as exc:
+            print(f"[db] статистика недоступна: {exc}", file=sys.stderr)
+        self.bot_state_set("db:maintenance", now.date().isoformat())
+
     def retention_cleanup(self, days: int = 30) -> dict[str, int]:
         """Ретеншн: чистит heartbeats/metrics/errors старше N дней (ТЗ §7.2).
 
@@ -1730,50 +1747,97 @@ class Monitor:
 
     # --- старт
 
+    def _cursor_key(self, source, topic):
+        chat = peer_id(self.entities.get(source.target))
+        return f"cursor:v1:{self.account}:{chat or source.target}:{topic or 0}"
+
+    async def _idle_chats(self, sources):
+        """Сверяем верхние ID пачками. Неизвестный ответ всегда означает обычное чтение."""
+        from telethon import utils
+        from telethon.tl.functions.messages import GetPeerDialogsRequest
+        from telethon.tl.types import InputDialogPeer
+        pending = {}
+        for source in sources:
+            if source.topics or source.catchup <= 0 or source.target not in self.entities:
+                continue
+            cursor = int(self.store.bot_state_get(self._cursor_key(source, None)) or 0)
+            if not cursor:
+                continue
+            try:
+                peer = utils.get_input_peer(self.entities[source.target])
+                pending[utils.get_peer_id(peer)] = (InputDialogPeer(peer), cursor)
+            except (TypeError, ValueError):
+                continue
+        idle = set()
+        items = list(pending.values())
+        for start in range(0, len(items), 40):
+            chunk = items[start:start + 40]
+            if len(chunk) < 3 or self.time_left() < 15:
+                break
+            request = GetPeerDialogsRequest([item[0] for item in chunk])
+            try:
+                result = await call(lambda: self.client(request), self.paced,
+                                    label="getPeerDialogs", retries=1)
+                for dialog in result.dialogs:
+                    chat = utils.get_peer_id(dialog.peer)
+                    if chat in pending and 0 < dialog.top_message <= pending[chat][1]:
+                        idle.add(chat)
+            except Exception as exc:
+                print(f"[i] проверка диалогов: {type(exc).__name__}, читаем по отдельности", file=sys.stderr)
+                break
+        if idle:
+            print(f"[i] [{self.account}] без новых сообщений: {len(idle)} чатов", file=sys.stderr)
+        return idle
+
     async def catch_up(self, sources: list[Source]) -> None:
         """Догоняем хвосты чатов. Когда бюджет прохода на исходе — новые чаты не начинаем:
         недочитанное пойдёт в следующий проход (чаты обходятся в случайном порядке, поэтому
         ни один не застаивается), зато этот проход закончится сам и всё сохранит.
         """
+        incremental = self.deadline is not None and bool(self.account)
+        idle = await self._idle_chats(sources) if incremental else set()
         for source in sources:
             entity = self.entities.get(source.target)
             if entity is None or source.catchup <= 0:
                 continue
+            if peer_id(entity) in idle and not source.topics:
+                continue
             if self.time_left() < 5:
                 self.catchup_left.append(source.target)
                 continue
-            if source.topics:
-                # форум-чат: читаем только выбранные темы (по каждой — свой хвост)
-                collected: list = []
-                for topic_id in source.topics:
-                    try:
-                        part = await call(
-                            lambda e=entity, n=source.catchup, t=topic_id:
-                                self.client.get_messages(e, limit=n, reply_to=t),
-                            self.paced, label=f"catchup({source.target}, тема {topic_id})",
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[!] catch-up {source.target}, тема {topic_id}: {exc}", file=sys.stderr)
-                        self.read_failures.append((source.target, type(exc).__name__))
-                        continue
-                    collected.extend(part or [])
-                messages = collected
-            else:
+            messages = []
+            positions = {}
+            for topic in source.topics or [None]:
+                if self.time_left() < 5:
+                    self.catchup_left.append(source.target)
+                    break
+                key = self._cursor_key(source, topic)
+                last = int(self.store.bot_state_get(key) or 0) if incremental else 0
+                options = {"reply_to": topic} if topic else {}
+                if last:
+                    options.update(min_id=last, reverse=True)
                 try:
-                    messages = await call(
-                        lambda e=entity, n=source.catchup: self.client.get_messages(e, limit=n),
-                        self.paced, label=f"catchup({source.target})",
+                    part = await call(
+                        lambda: self.client.get_messages(entity, limit=source.catchup, **options),
+                        self.paced, label=f"catchup({source.target}, {topic})",
                     )
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[!] catch-up {source.target}: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    print(f"[!] catch-up {source.target}, тема {topic}: {exc}", file=sys.stderr)
                     self.read_failures.append((source.target, type(exc).__name__))
                     continue
+                fresh_part = [m for m in part or [] if m.id > last]
+                messages.extend(fresh_part)
+                if incremental and fresh_part:
+                    positions[key] = max(m.id for m in fresh_part)
             scanned_before = self.counter["scanned"]
             too_old_before = self.counter["too_old"]
             found = 0
             for message in sorted(messages or [], key=lambda m: m.id):   # старые -> новые
                 if await self.process_message(message, source):
                     found += 1
+            # Только после обработки всей пачки. При обрыве повтор защищён таблицей seen.
+            for key, position in positions.items():
+                self.store.bot_state_set(key, str(position))
             # «взято» — сколько забрали из чата, «новых» — сколько увидели впервые:
             # остальное уже попадалось в прошлых проходах (дедупликация по id сообщения)
             fresh = self.counter["scanned"] - scanned_before
@@ -3564,6 +3628,28 @@ async def check_sources(args, defaults: dict, sources: list, store, api_id: int,
     return code
 
 
+def active_pauses(store, accounts, now=None):
+    """Показываем срок нашей паузы с запасом, а не обещание снятия лимита Telegram."""
+    now = time.time() if now is None else now
+    lines = []
+    for acc in accounts:
+        for label, key in (
+            ("аккаунт", f"forward:flood_until:{acc.name}:{acc.session}"),
+            ("пересылка", f"forward:send_until:{acc.name}"),
+            ("запросы Telegram", f"operation:flood_until:{acc.name}:{acc.session}"),
+        ):
+            until = float(store.bot_state_get(key) or 0)
+            if until <= now:
+                continue
+            remaining = math.ceil(until - now)
+            hours, seconds = divmod(remaining, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            end = datetime.fromtimestamp(until, timezone(timedelta(hours=3)))
+            lines.append(f"⏳ {acc.name} · {label}: осталось {hours:02}:{minutes:02}:{seconds:02} "
+                         f"(до {end:%d.%m %H:%M:%S} МСК)")
+    return lines
+
+
 class ServiceNotify:
     """Служебные сообщения ботом в TG_NOTIFY_CHAT: как радар поработал, что упало.
 
@@ -3906,6 +3992,8 @@ async def async_main(args) -> None:
     add_flood_hook(flood_to_db)
 
     # ретеншн: heartbeats/metrics/errors старше 30 дней не храним, чтобы база не пухла (ТЗ §7.2)
+    if args.once:
+        store.optimize_history(args.dedup_window)
     removed = store.retention_cleanup(days=30)
     if any(removed.values()):
         print(f"[i] ретеншн: чищены записи старше 30 дней — "
@@ -4298,6 +4386,8 @@ async def async_main(args) -> None:
 
     if not runners and deferred and not failed_accounts and not transient_failed:
         print("[flood] все активные аккаунты отложены по ограничению Telegram", file=sys.stderr)
+        await service.send("Проход · все аккаунты на паузе\n" + "\n".join(active_pauses(store, accounts)),
+                           key="summary", force=True)
         return
     if not runners:
         sys.exit("Нет чатов для работы: проверь список источников и поле account в sources.yaml"
@@ -4386,6 +4476,10 @@ async def async_main(args) -> None:
             run_read = sum(int(getattr(monitor, "counter", {}).get("scanned", 0) or 0)
                            for _a, _c, monitor in runners)
             for acc, client, monitor in runners:
+                operation = getattr(monitor.paced, "operation_until", 0)
+                if operation > time.time():
+                    key = f"operation:flood_until:{acc.name}:{acc.session}"
+                    store.bot_state_set(key, str(max(operation, float(store.bot_state_get(key) or 0))))
                 until = getattr(monitor.paced, "flood_until", 0)
                 if until:
                     stamp = datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m %H:%M UTC")
@@ -4442,7 +4536,10 @@ async def async_main(args) -> None:
             leftover=[t for _a, _c, m in runners for t in getattr(m, "catchup_left", [])],
             leftover_by=[(a2.name, len(getattr(m, "catchup_left", []) or []), len(getattr(m, "sources", []) or []))
                          for a2, _c2, m in runners])
-        await service.send(text, key="summary", force=bool(found or forwarded or not read))
+        pauses = active_pauses(store, accounts)
+        if pauses:
+            text += "\n" + "\n".join(pauses)
+        await service.send(text, key="summary", force=bool(pauses or found or forwarded or not read))
 
     # длительность прохода пригодится для /cost: стоимость считаем от фактического расхода
     store.bot_state_set("pass:last_seconds", f"{time.time() - pass_started:.1f}")

@@ -867,7 +867,7 @@ async def main() -> None:
             template[key.strip()] = value.strip()
     passed = set(re.findall(r"^\t\t([A-Z][A-Z0-9_]+):", worker, flags=re.MULTILINE))
     # выключатели и список сессий задаются в дашборде по желанию: в шаблон секретов они не входят
-    non_secret = set((config.get("vars") or {}).keys()) | {"RADAR_ON", "TG_COMMANDS", "RADAR_SESSIONS"}
+    non_secret = set((config.get("vars") or {}).keys()) | {"RADAR_ON", "TG_COMMANDS", "RADAR_SESSIONS", "RADAR_DB_COMPACT", "RADAR_DB_GZIP"}
     expected = sorted(passed - non_secret)
     checks.append(("шаблон секретов = ровно то, что Worker передаёт в контейнер, минус vars",
                    sorted(template) == expected and len(expected) == 8,

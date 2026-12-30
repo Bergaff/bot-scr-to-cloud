@@ -135,6 +135,7 @@ async def call(factory, paced: Paced, retries: int = 4, label: str = ""):
         except FloodWaitError as exc:
             wait = exc.seconds * 1.2 + 5
             paced.flood_until = max(getattr(paced, "flood_until", 0), time.time() + wait)
+            paced.operation_until = max(getattr(paced, "operation_until", 0), time.time() + wait)
             limit = getattr(paced, "max_wait", None)
             limit = limit() if callable(limit) else limit
             if limit is not None and wait > limit:

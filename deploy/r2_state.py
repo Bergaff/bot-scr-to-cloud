@@ -21,6 +21,10 @@ AWS Signature V4 — hmac и hashlib из стандартной библиот�
 """
 from __future__ import annotations
 
+import gzip
+import shutil
+import time
+from contextlib import closing
 import hashlib
 import hmac
 import os
@@ -285,7 +289,8 @@ def checkpoint_db(db_path: str | Path) -> bool:
         return False
     connection = sqlite3.connect(str(path))
     try:
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            return False
         connection.commit()
     except sqlite3.Error:
         return False
@@ -299,6 +304,100 @@ def checkpoint_db(db_path: str | Path) -> bool:
             except OSError:
                 pass
     return True
+
+
+def download_db(client, path, log=print):
+    """Старые SQLite и новые gzip-снимки используют один атомарно обновляемый ключ."""
+    started = time.monotonic()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        raw = Path(tmp) / "snapshot"
+        status = client.download(KEY_DB, raw)
+        if status != "ok":
+            return status
+        size = raw.stat().st_size
+        with raw.open("rb") as stream:
+            zipped = stream.read(2) == b"\x1f\x8b"
+        if zipped:
+            decoded = Path(tmp) / "restored"
+            with gzip.open(raw, "rb") as src, decoded.open("wb") as dest:
+                shutil.copyfileobj(src, dest, 1024 * 1024)  # проверяет CRC до замены
+            raw = decoded
+        with raw.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\x00":
+                raise R2Error("неверный формат снимка SQLite")
+        raw.replace(path)
+        log(f"[db] загрузка {size / 1048576:.2f} -> {path.stat().st_size / 1048576:.2f} MiB, "
+            f"{time.monotonic()-started:.1f} с")
+        return status
+
+
+def compact_snapshot(path, tmp, log):
+    """Работаем только с отдельной копией. При сбое исходная база остаётся целой."""
+    with closing(sqlite3.connect(path)) as db:
+        try:
+            profile = db.execute("SELECT value FROM bot_state WHERE key='db:profile'").fetchone()
+            if profile:
+                log(f"[db] крупнейшие таблицы и индексы до обслуживания, MiB: {profile[0]}")
+        except sqlite3.Error:
+            pass
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE name='seen' AND type='table'").fetchone()
+        if not schema or "WITHOUT ROWID" in schema[0].upper():
+            return path
+        if [r[1] for r in db.execute("PRAGMA table_info(seen)")] != ["chat_key", "msg_id"]:
+            return path
+    if shutil.disk_usage(tmp).free < path.stat().st_size * 3 + 64 * 1048576:
+        log("[db] мало места для уплотнения, оставляем исходный снимок")
+        return path
+    copy = Path(tmp) / "compact.db"
+    shutil.copyfile(path, copy)
+    with closing(sqlite3.connect(copy)) as db:
+        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("CREATE TABLE seen_new(chat_key TEXT NOT NULL, msg_id INTEGER NOT NULL, "
+                   "PRIMARY KEY(chat_key,msg_id)) WITHOUT ROWID")
+        db.execute("INSERT INTO seen_new SELECT chat_key,msg_id FROM seen ORDER BY chat_key,msg_id")
+        if db.execute("SELECT (SELECT count(*) FROM seen) != (SELECT count(*) FROM seen_new)").fetchone()[0]:
+            raise sqlite3.DatabaseError("число записей seen изменилось")
+        db.execute("DROP TABLE seen")
+        db.execute("ALTER TABLE seen_new RENAME TO seen")
+        db.commit()
+        db.execute("VACUUM")
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise sqlite3.DatabaseError("ошибка проверки копии")
+    log(f"[db] уплотнение {path.stat().st_size / 1048576:.2f} -> {copy.stat().st_size / 1048576:.2f} MiB")
+    return copy
+
+
+def upload_db(client, path, log=print):
+    path = Path(path)
+    if not path.exists():
+        return "missing"
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        snapshot = path
+        if os.getenv("RADAR_DB_COMPACT", "1") != "0":
+            try:
+                snapshot = compact_snapshot(path, tmp, log)
+            except (OSError, sqlite3.Error) as exc:
+                log(f"[db] уплотнение пропущено: {exc}")
+        size = snapshot.stat().st_size
+        if os.getenv("RADAR_DB_GZIP", "1") != "0":
+            packed = Path(tmp) / "db.gz"
+            try:
+                with snapshot.open("rb") as src, packed.open("wb") as dest:
+                    with gzip.GzipFile(filename="", fileobj=dest, mode="wb", compresslevel=1, mtime=0) as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+                if packed.stat().st_size < size:
+                    snapshot = packed
+            except OSError as exc:
+                log(f"[db] сохраняем без сжатия: {exc}")
+        elapsed = time.monotonic() - started
+        status = client.upload(snapshot, KEY_DB)
+        log(f"[db] сохранение {size / 1048576:.2f} -> {snapshot.stat().st_size / 1048576:.2f} MiB, "
+            f"подготовка {elapsed:.1f} с, всего {time.monotonic()-started:.1f} с")
+        return status
 
 
 def restore_state(client: R2Client | None, workdir: str | Path = ".", *,
@@ -322,7 +421,7 @@ def restore_state(client: R2Client | None, workdir: str | Path = ".", *,
         status = client.download(key, root / f"{name}.session")
         report["sessions"][name] = status            # type: ignore[index]
         log(f"[i] сессия {name}: {status}" + ("" if status == "ok" else f" (в R2 ключ {key})"))
-    report["db"] = client.download(KEY_DB, root / db_name)
+    report["db"] = download_db(client, root / db_name, log)
     for suffix in ("-wal", "-shm"):                  # от прошлой жизни контейнера не должно остаться
         stale = root / f"{db_name}{suffix}"
         if stale.exists():
@@ -349,8 +448,9 @@ def save_state(client: R2Client | None, workdir: str | Path = ".", *,
         log("[!] R2 не настроен: состояние НЕ сохранено — после сна контейнера всё пропадёт")
         return report
     root = Path(workdir)
-    checkpoint_db(root / db_name)
-    report["db"] = client.upload(root / db_name, KEY_DB)
+    if (root / db_name).exists() and not checkpoint_db(root / db_name):
+        raise R2Error("не удалось сохранить WAL, старый снимок R2 оставлен")
+    report["db"] = upload_db(client, root / db_name, log)
     for name in sessions:
         path = root / f"{name}.session"
         report["sessions"][name] = client.upload(path, session_key(name))   # type: ignore[index]

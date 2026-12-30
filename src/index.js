@@ -84,6 +84,8 @@ function containerEnv(env) {
 		TG_COMMANDS: String(env.TG_COMMANDS ?? '1'),
 		RADAR_SESSIONS: String(env.RADAR_SESSIONS ?? ''),
 		RADAR_ARGS: String(env.RADAR_ARGS ?? '--once --catchup 0 --notify bot --mode B'),
+		RADAR_DB_GZIP: String(env.RADAR_DB_GZIP ?? '1'),
+		RADAR_DB_COMPACT: String(env.RADAR_DB_COMPACT ?? '1'),
 		RADAR_TIMEOUT: String(env.RADAR_TIMEOUT ?? '540'),
 	};
 }

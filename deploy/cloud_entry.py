@@ -50,7 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from r2_state import (KEY_DB, KEY_METRICS, R2Client, R2Error, checkpoint_db,  # noqa: E402
-                      missing_sessions, restore_state, save_state, session_key)
+                      download_db, missing_sessions, restore_state, save_state, session_key)
 import session_sync  # noqa: E402
 
 # БЕЗ «--catchup 0»: флаг перекрывает catchup у каждого чата, а в разовом проходе
@@ -696,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif path == "/sources-check":
                         runner.restore()
                     elif path == "/usage":
-                        runner.client.download(KEY_DB, runner.workdir / runner.db_name)
+                        download_db(runner.client, runner.workdir / runner.db_name)
                 self._diagnostic(path)
             except (R2Error, OSError) as exc:
                 self._send(502, f"Ошибка диагностики: {type(exc).__name__}")
