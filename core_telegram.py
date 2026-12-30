@@ -134,6 +134,7 @@ async def call(factory, paced: Paced, retries: int = 4, label: str = ""):
             return await factory()
         except FloodWaitError as exc:
             wait = exc.seconds * 1.2 + 5
+            paced.flood_until = max(getattr(paced, "flood_until", 0), time.time() + wait)
             limit = getattr(paced, "max_wait", None)
             limit = limit() if callable(limit) else limit
             if limit is not None and wait > limit:
@@ -521,12 +522,25 @@ def format_join_snapshot(account: str, label: str, info: dict, snap: dict) -> st
     return "\n".join(lines)[:3900]
 
 
+def reserve_join(memory, account, limit):
+    """Общий лимит попыток по ссылке и по имени за скользящие 24 часа."""
+    if not limit or not account or memory is None:
+        return True
+    key = f"join:attempts:{account}"
+    now = time.time()
+    attempts = [t for t in json.loads(memory.bot_state_get(key) or "[]") if t > now - 86400]
+    if len(attempts) >= limit:
+        return False
+    memory.bot_state_set(key, json.dumps(attempts + [now]))
+    return True
+
+
 async def resolve_targets(client, targets: list[str], paced: Paced,
                           auto_join: bool = False,
                           max_joins: int = MAX_JOINS_PER_PASS,
                           report: dict | None = None,
                           memory=None, account: str = "",
-                          time_budget: float | None = None) -> dict[str, object]:
+                          time_budget: float | None = None, daily_joins: int = 0) -> dict[str, object]:
     """'@chat' / 'https://t.me/name' / 'https://t.me/+invite' / '-100…' -> entity.
 
     С auto_join аккаунт сам вступает в чаты, где его ещё нет: по ссылке-приглашению
@@ -661,6 +675,9 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                     report[target] = ("deferred", "вступление отложено (не больше "
                                                   f"{max_joins} за проход), дойдёт позже")
                     continue
+                if not reserve_join(memory, account, daily_joins):
+                    report[target] = ("deferred", "лимит попыток вступления за 24 ч")
+                    continue
                 joins_done += 1
                 outcome: dict = {}
                 entity = await _join_by_invite(client, target, hash_, paced, outcome)
@@ -714,6 +731,8 @@ async def resolve_targets(client, targets: list[str], paced: Paced,
                     status = _give_up(memory, account, target)               # заявки не принимают: не продолжаем
                 elif max_joins and joins_done >= max_joins:
                     status = ("deferred", f"вступление отложено (не больше {max_joins} за проход), дойдёт позже")
+                elif not reserve_join(memory, account, daily_joins):
+                    status = ("deferred", "лимит попыток вступления за 24 ч")
                 else:
                     joins_done += 1
                     outcome = {}
@@ -754,7 +773,7 @@ async def _join_public(client, entity, target: str, paced: Paced, outcome: dict)
 
     try:
         updates = await call(lambda: client(JoinChannelRequest(entity)), paced,
-                             label=f"join({target})", retries=2)
+                             label=f"join({target})", retries=1)
         chats = getattr(updates, "chats", None) or []
         title = getattr(chats[0], "title", None) if chats else None
         print(f"[+] вступил: {target} -> «{title or getattr(entity, 'title', target)}»", file=sys.stderr)
@@ -792,7 +811,7 @@ async def _join_by_invite(client, target: str, hash_: str, paced: Paced,
 
     try:
         updates = await call(lambda: client(ImportChatInviteRequest(hash_)), paced,
-                             label=f"join({target})", retries=2)
+                             label=f"join({target})", retries=1)
         chat = getattr(updates, "chats", [None])[0]
         print(f"[+] подписался по приглашению: {target} -> «{getattr(chat, 'title', target)}»",
               file=sys.stderr)

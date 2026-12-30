@@ -4222,6 +4222,8 @@ async def async_main(args) -> None:
         # В режиме --once даже короткий FloodWait здесь откладываем до следующего тика.
         if args.once:
             acc_paced.max_wait = 0
+            if forwarder is not None:
+                forwarder.scheduled = True
         try:
             if forwarder is not None and not await forwarder.prepare():
                 forwarder = None
@@ -4233,6 +4235,7 @@ async def async_main(args) -> None:
             store.log_error("FloodWaitError", note, account=acc.name)
             deferred.append(acc.name)
             await client.disconnect()
+            await service.send(note, key=f"flood:recipient:{acc.name}", force=True)
             continue
 
         monitor = Monitor(client, store, acc_sources, notifier, acc_paced,
@@ -4343,7 +4346,7 @@ async def async_main(args) -> None:
                 try:
                     resolved = await resolve_targets(client, [s_.target for s_ in monitor.sources], monitor.paced,
                                                      auto_join=args.auto_join, report=chat_report,
-                                                     memory=store, account=acc.name,
+                                                     memory=store, account=acc.name, daily_joins=5,
                                                      time_budget=min(PREP_BUDGET_SECONDS, monitor.time_left() * 0.45))
                 finally:
                     monitor.paced.max_wait = normal_wait
@@ -4383,6 +4386,11 @@ async def async_main(args) -> None:
             run_read = sum(int(getattr(monitor, "counter", {}).get("scanned", 0) or 0)
                            for _a, _c, monitor in runners)
             for acc, client, monitor in runners:
+                until = getattr(monitor.paced, "flood_until", 0)
+                if until:
+                    stamp = datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m %H:%M UTC")
+                    await service.send(f"⏳ [{acc.name}] Telegram FloodWait. Пауза для операции до {stamp}.",
+                                       key=f"flood:operation:{acc.name}")
                 monitor.flush_stats()                 # счётчики — в базу до среза метрик
             for acc, client, monitor in runners:
                 # Пульс за проход. Без него панель (--panel-only) в схеме B не видела бы, жив ли

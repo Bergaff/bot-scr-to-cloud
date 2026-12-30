@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import time
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -45,17 +46,41 @@ class Forwarder:
         self.paced, self.mode = paced, mode
         self.max_per_day, self.fallback, self.dry_run = max_per_day, fallback, dry_run
         self.target = None
+        self.scheduled = False
+        self.pause_key = f"forward:send_until:{account}"
+        self.cache_key = f"forward:verified:{account}:{str(target).lower()}"
         self.sent_today = 0
         self.stopped_reason: str | None = None
 
     # ------------------------------------------------------------------ подготовка
 
+    async def _recipient(self):
+        # ID и access_hash остаются в собственной .session аккаунта. В БД — только
+        # время проверки и ID, чтобы не принять чужую запись с тем же username.
+        from telethon.utils import get_peer_id
+        session = getattr(self.client, "session", None)
+        cacheable = self.account and session is not None and str(self.target_name).startswith("@")
+        if cacheable:
+            try:
+                stamp, peer_id = self.store.bot_state_get(self.cache_key, "").split(":")
+                if 0 <= time.time() - float(stamp) < 86400:
+                    peer = session.get_input_entity(self.target_name)
+                    if get_peer_id(peer) == int(peer_id):
+                        print(f"[i] [{self.account}] получатель из кеша сессии", file=sys.stderr)
+                        return peer
+            except (TypeError, ValueError, AttributeError):
+                pass
+        peer = await call(lambda: self.client.get_entity(self.target_name),
+                          self.paced, label=f"get_entity({self.target_name})")
+        if cacheable and getattr(peer, "access_hash", None):
+            self.store.bot_state_set(self.cache_key, f"{time.time()}:{get_peer_id(peer)}")
+        return peer
+
     async def prepare(self) -> bool:
         """Разрешает получателя и считает, сколько уже отправлено сегодня."""
         self.sent_today = self.store.forwarded_window(self.account or None)
         try:
-            self.target = await call(lambda: self.client.get_entity(self.target_name),
-                                     self.paced, label=f"get_entity({self.target_name})")
+            self.target = await self._recipient()
         except FloodWaitTooLong:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -76,6 +101,17 @@ class Forwarder:
 
     # ------------------------------------------------------------------ отправка
 
+    def _pause_sending(self, wait):
+        resume = time.time() + wait
+        self.store.bot_state_set(self.pause_key, str(resume))
+        self.paced.flood_until = max(getattr(self.paced, "flood_until", 0), resume)
+
+    def _queue_flood(self, key, msg_id):
+        self.stopped_reason = "flood_wait"
+        self.store.queue_forward(key, msg_id, error="flood_wait", account=self.account)
+        self.store.bump_stats(key, account=self.account, deferred=1)
+        return "limit"
+
     def _cap_reached(self) -> bool:
         return bool(self.max_per_day) and self.sent_today >= self.max_per_day
 
@@ -85,6 +121,8 @@ class Forwarder:
         key, msg_id = hit["chat_key"], hit["msg_id"]
         if self.store.was_forwarded(key, msg_id):
             return "duplicate"
+        if self.scheduled and float(self.store.bot_state_get(self.pause_key) or 0) > time.time():
+            return self._queue_flood(key, msg_id)
         if self._cap_reached():
             if self.stopped_reason is None:
                 self.stopped_reason = "daily_limit"
@@ -103,36 +141,37 @@ class Forwarder:
         from telethon.errors import ChatForwardsRestrictedError, FloodWaitError, RPCError
 
         try:
-            if self.mode == "forward" and getattr(message, "noforwards", False) is True:
-                raise ChatForwardsRestrictedError(None)   # Telegram сам пометил: пересылка запрещена — не стучимся зря
-            if self.mode == "forward":
-                await self.paced.wait()
-                sent = await self.client.forward_messages(self.target, messages=[message])
-                await self._link_reply(sent, hit, mode_override)
-                status, error = "forwarded", ""
-            else:
-                await self.paced.wait()
-                hit = dict(hit, contact=await self._contact(message, hit))
-                await self.client.send_message(self.target, self._text_with_link(hit))
-                status, error = "copied", ""
-        except ChatForwardsRestrictedError:
-            # в чате отключено сохранение контента: пересылка запрещена
-            if self.fallback == "link":
-                contact = await self._contact(message, hit)
-                if not contact and hit.get("intent") == "offer":
-                    # предложение («везу», «есть места») без телефона и @username: приёмнику нечего
-                    # передать, он подставил бы чужой контакт (аккаунта радара) — лучше молчать
-                    status, error = "skipped", "no_contact_offer"
+            try:
+                if self.mode == "forward" and getattr(message, "noforwards", False) is True:
+                    raise ChatForwardsRestrictedError(None)   # Telegram сам пометил: пересылка запрещена — не стучимся зря
+                if self.mode == "forward":
+                    await self.paced.wait()
+                    sent = await self.client.forward_messages(self.target, messages=[message])
+                    await self._link_reply(sent, hit, mode_override)
+                    status, error = "forwarded", ""
                 else:
                     await self.paced.wait()
-                    hit = dict(hit, contact=contact)
-                    await self.client.send_message(self.target, self._text_with_link(hit, note=True))
-                    status, error = "copied", "forwards_restricted"
-            else:
-                status, error = "skipped", "forwards_restricted"
+                    hit = dict(hit, contact=await self._contact(message, hit))
+                    await self.client.send_message(self.target, self._text_with_link(hit))
+                    status, error = "copied", ""
+            except ChatForwardsRestrictedError:
+                # в чате отключено сохранение контента: пересылка запрещена
+                if self.fallback == "link":
+                    contact = await self._contact(message, hit)
+                    if not contact and hit.get("intent") == "offer":
+                        # предложение («везу», «есть места») без телефона и @username: приёмнику нечего
+                        # передать, он подставил бы чужой контакт (аккаунта радара) — лучше молчать
+                        status, error = "skipped", "no_contact_offer"
+                    else:
+                        await self.paced.wait()
+                        hit = dict(hit, contact=contact)
+                        await self.client.send_message(self.target, self._text_with_link(hit, note=True))
+                        status, error = "copied", "forwards_restricted"
+                else:
+                    status, error = "skipped", "forwards_restricted"
         except FloodWaitError as exc:
             wait = exc.seconds * 1.2 + 5
-            print(f"[flood] пересылка: ждём {wait:.0f} с", file=sys.stderr)
+            print(f"[flood] [{self.account}] пауза пересылки {wait:.0f} с", file=sys.stderr)
             # панель увидит ограничение: пишем сами (знаем аккаунт и чат), без общего хука —
             # иначе одно событие попало бы в базу дважды
             until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).astimezone().strftime("%H:%M")
@@ -141,6 +180,9 @@ class Forwarder:
             self.store.log_error("FloodWaitError",
                                  f"пересылка: Telegram просит {exc.seconds} с, ждём до {until}",
                                  account=self.account or None)
+            if self.scheduled:
+                self._pause_sending(wait)
+                return self._queue_flood(key, msg_id)
             import asyncio
             await asyncio.sleep(wait)
             try:
@@ -151,6 +193,11 @@ class Forwarder:
                 status, error = "failed", f"{type(retry_exc).__name__}: {retry_exc}"
         except RPCError as exc:
             status, error = "failed", f"{type(exc).__name__}: {exc}"
+            if self.scheduled and type(exc).__name__ in ("PeerIdInvalidError", "UserIdInvalidError",
+                                                              "ChannelInvalidError"):
+                self.store.bot_state_set(self.cache_key, "")
+                self.store.queue_forward(key, msg_id, error="invalid_peer", account=self.account)
+                return "limit"
             if "PEER_FLOOD" in str(exc).upper():
                 self.stopped_reason = "peer_flood"
                 print("[!] PEER_FLOOD — Telegram ограничил отправку сообщений с этого аккаунта. "
@@ -200,7 +247,8 @@ class Forwarder:
                 result["timeboxed"] = True
                 result["leftover"] += 1
                 continue
-            if self._cap_reached():
+            if self._cap_reached() or (self.scheduled and
+                    float(self.store.bot_state_get(self.pause_key) or 0) > time.time()):
                 result["leftover"] += 1
                 continue
             hit = self.store.get_hit(chat_key, msg_id)
@@ -328,6 +376,9 @@ class Forwarder:
             await self.paced.wait()
             await self.client.send_message(self.target, link, reply_to=reply_id, link_preview=False)
         except Exception as exc:  # noqa: BLE001 - ссылка вторична, пересылка уже ушла
+            from telethon.errors import FloodWaitError
+            if self.scheduled and isinstance(exc, FloodWaitError):
+                self._pause_sending(exc.seconds * 1.2 + 5)
             print(f"[!] ссылка на сообщение не отправлена ({type(exc).__name__}): {exc}", file=sys.stderr)
 
     @staticmethod
