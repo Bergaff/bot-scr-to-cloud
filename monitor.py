@@ -4138,7 +4138,13 @@ async def async_main(args) -> None:
     runners: list[tuple[AccountConfig, object, Monitor]] = []
     failed_accounts: list[str] = []
     transient_failed: list[str] = []
+    deferred = []
     for acc in accounts:
+        cooldown = f"forward:flood_until:{acc.name}:{acc.session}"
+        if args.once and float(store.bot_state_get(cooldown) or 0) > time.time():
+            print(f"[flood] [{acc.name}] пауза Telegram ещё действует, аккаунт отложен", file=sys.stderr)
+            deferred.append(acc.name)
+            continue
         acc_sources = buckets[acc.name]
         if not acc_sources:
             print(f"[i] у аккаунта «{acc.name}» нет чатов в конфиге — пропускаю "
@@ -4212,8 +4218,22 @@ async def async_main(args) -> None:
         # заставлял второй аккаунт ждать паузы после вызовов первого (проход выходил вдвое длиннее)
         acc_paced = paced.clone() if multi else paced
         forwarder = build_forwarder(client, acc, store, acc_paced, args)
-        if forwarder is not None and not await forwarder.prepare():
-            forwarder = None
+        # Получателя ищем последовательно, до создания Monitor и его flood_budget.
+        # В режиме --once даже короткий FloodWait здесь откладываем до следующего тика.
+        if args.once:
+            acc_paced.max_wait = 0
+        try:
+            if forwarder is not None and not await forwarder.prepare():
+                forwarder = None
+        except FloodWaitTooLong as exc:
+            until = time.time() + exc.retry_after
+            store.bot_state_set(cooldown, str(until))
+            note = f"[{acc.name}] получатель пересылки: пауза Telegram {exc.retry_after:.0f} с, аккаунт отложен"
+            print(f"[flood] {note}", file=sys.stderr)
+            store.log_error("FloodWaitError", note, account=acc.name)
+            deferred.append(acc.name)
+            await client.disconnect()
+            continue
 
         monitor = Monitor(client, store, acc_sources, notifier, acc_paced,
                           explain=args.explain, skip_out=not args.include_own,
@@ -4226,7 +4246,7 @@ async def async_main(args) -> None:
                           account=acc.name, show_account=multi,
                           only_intents=tuple(x.strip() for x in (args.only_intent or "").split(",") if x.strip()),
                           only_directions=tuple(x.strip() for x in (args.only_direction or "").split(",") if x.strip()),
-                          deadline=deadline, flood_wait_limit=args.flood_wait_limit,
+                          deadline=deadline, flood_wait_limit=args.flood_wait_limit or (budget * 0.25 if args.once else 0),
                           drop_seekers=not args.keep_seekers, sender_dedup=not args.no_sender_dedup)
         runners.append((acc, client, monitor))
 
@@ -4273,6 +4293,9 @@ async def async_main(args) -> None:
         print(f"[!] Не вошли аккаунты: {', '.join(failed_accounts)} — проход идёт без них "
               f"(причина и что делать — выше и в сообщении бота)", file=sys.stderr)
 
+    if not runners and deferred and not failed_accounts and not transient_failed:
+        print("[flood] все активные аккаунты отложены по ограничению Telegram", file=sys.stderr)
+        return
     if not runners:
         sys.exit("Нет чатов для работы: проверь список источников и поле account в sources.yaml"
                  if not failed_accounts and not transient_failed else

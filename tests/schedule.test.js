@@ -32,3 +32,10 @@ test('резерв, занятость, паузы и ручной сброс', 
 	await guardedPass(env, 0, async () => new Response('ok'), true);
 	assert.equal(data.has(key), false);
 });
+
+test('таймаут не блокирует резервный запуск', async () => {
+	const env = { RADAR_STATE: { get: async key => key.endsWith('last_pass.json')
+		? { json: () => ({ finished_at: new Date().toISOString(), ok: false }) } : null } };
+	const response = await guardedPass(env, 8, async () => new Response('ok'));
+	assert.equal(response.status, 200);
+});

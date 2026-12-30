@@ -20,7 +20,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 
-from core_telegram import call
+from core_telegram import FloodWaitTooLong, call
 
 MENTION_RE = re.compile(r"(?<![\w/@.])@[A-Za-z][A-Za-z0-9_]{3,31}(?!\w)")
 PHONE_RE = re.compile(r"(?<![\w/])(?:\+|00)?\d(?:[\s\-().]?\d){8,14}(?!\w)")
@@ -56,6 +56,8 @@ class Forwarder:
         try:
             self.target = await call(lambda: self.client.get_entity(self.target_name),
                                      self.paced, label=f"get_entity({self.target_name})")
+        except FloodWaitTooLong:
+            raise
         except Exception as exc:  # noqa: BLE001
             print(f"[!] Не удалось найти получателя {self.target_name}: {type(exc).__name__} {exc}",
                   file=sys.stderr)

@@ -36,7 +36,7 @@ export async function guardedPass(env, gap, run, manual = false) {
 		if (gap) {
 			const last = await read(bucket, 'state/last_pass.json');
 			const age = Date.now() - Date.parse(last.finished_at);
-			if (age >= 0 && age < gap * MINUTE) {
+			if (last.ok !== false && age >= 0 && age < gap * MINUTE) {
 				console.log('[radar] свежий проход, контейнер не запускаем');
 				return;
 			}

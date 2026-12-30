@@ -137,9 +137,11 @@ async def call(factory, paced: Paced, retries: int = 4, label: str = ""):
             limit = getattr(paced, "max_wait", None)
             limit = limit() if callable(limit) else limit
             if limit is not None and wait > limit:
-                raise FloodWaitTooLong(
+                error = FloodWaitTooLong(
                     f"{label}: Telegram просит ждать {wait:.0f} с, а в бюджете прохода "
                     f"осталось {limit:.0f} с — чат пропущен, дойдёт в следующий проход")
+                error.retry_after = wait
+                raise error from exc
             print(f"[flood] {label}: ждём {wait:.0f} с (Telegram просит {exc.seconds} с)", file=sys.stderr)
             notify_flood(label, exc.seconds, wait)     # бот-панель увидит ограничение (ТЗ §7.3)
             paced.slept = getattr(paced, "slept", 0.0) + wait

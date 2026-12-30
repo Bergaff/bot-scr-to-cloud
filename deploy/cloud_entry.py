@@ -118,7 +118,7 @@ def skip_if_recent(last: dict, min_gap: str, now: datetime | None = None) -> flo
         finished = datetime.fromisoformat(str((last or {}).get("finished_at")))
     except (TypeError, ValueError):
         return None
-    if gap <= 0:
+    if gap <= 0 or last.get("ok") is False:
         return None
     if finished.tzinfo is None:
         finished = finished.replace(tzinfo=timezone.utc)
@@ -239,7 +239,7 @@ class RadarRunner:
         if self.client is None or not result.get("finished_at"):
             return
         try:
-            self.client.put_object(self.LAST_PASS_KEY, json.dumps({"finished_at": result["finished_at"]}).encode(),
+            self.client.put_object(self.LAST_PASS_KEY, json.dumps({"finished_at": result["finished_at"], "ok": result.get("ok")}).encode(),
                                    "application/json")
         except Exception as exc:                        # noqa: BLE001 - метка не должна ронять проход
             self._log(f"[!] метку последнего прохода в R2 записать не вышло: {type(exc).__name__}: {exc}")
@@ -252,7 +252,7 @@ class RadarRunner:
             raw = self.client.get_object(self.LAST_PASS_KEY)
             data = json.loads(raw.decode("utf-8")) if raw else {}
             if isinstance(data, dict) and data.get("finished_at"):
-                return {"finished_at": data["finished_at"]}
+                return {"finished_at": data["finished_at"], "ok": data.get("ok")}
         except Exception:                               # noqa: BLE001 - нет метки: считаем, что проходов не было
             pass
         return self.last

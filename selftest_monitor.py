@@ -1364,6 +1364,20 @@ async def main() -> None:
             return None
 
     fwd_store = HitStore(str(workdir / "fwd.sqlite3"))
+    class LimitedRecipient:
+        async def get_entity(self, target):
+            from telethon.errors import FloodWaitError
+            raise FloodWaitError(request=None, capture=20101)
+
+    limited = Forwarder(LimitedRecipient(), "@parcel_transfer_bot", fwd_store, Paced(0))
+    limited.paced.max_wait = 0
+    try:
+        await asyncio.wait_for(limited.prepare(), timeout=2)
+    except _FWTL as exc:
+        assert exc.retry_after >= 20101
+    else:
+        raise AssertionError("FloodWait получателя должен отложить только его аккаунт")
+
     fwd_client = FwdClient(entity, [], restricted_ids={1010})
     forwarder = Forwarder(fwd_client, "@parcel_transfer_bot", fwd_store, Paced(0),
                           mode="forward", max_per_day=2, fallback="link")
