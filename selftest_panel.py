@@ -187,6 +187,18 @@ async def main() -> None:
     shutil.rmtree(WORKDIR, ignore_errors=True)
     WORKDIR.mkdir(parents=True, exist_ok=True)
 
+    from bot_panel import HttpTransport
+    transport_http = HttpTransport("fake", timeout=25)
+    requests = []
+    def capture(method, payload, timeout):
+        requests.append((payload["timeout"], timeout))
+        return {"ok": True, "result": []}
+    transport_http._request = capture
+    await transport_http.get_updates(10, timeout=0)
+    await transport_http.get_updates(10)
+    checks.append(("разовый опрос не ждёт, long polling сохраняется",
+                   requests == [(0, 10), (25, 35)], str(requests)))
+
     clock = FakeClock()
     transport = FakeTransport(clock)
     store = make_store(WORKDIR / "panel.sqlite3")

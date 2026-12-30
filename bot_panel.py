@@ -271,7 +271,7 @@ class HttpTransport:
     # --- асинхронная обёртка
 
     async def get_updates(self, offset: int, timeout: int | None = None) -> list[dict]:
-        wait = timeout or self.timeout
+        wait = self.timeout if timeout is None else timeout  # 0 — без long polling
         result = await asyncio.to_thread(
             self._request, "getUpdates",
             {"offset": offset, "timeout": wait, "allowed_updates": ["message"]},

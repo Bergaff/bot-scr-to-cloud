@@ -4455,13 +4455,17 @@ async def async_main(args) -> None:
     except Exception:                                             # noqa: BLE001
         pass
 
-    # команды из Telegram: /status, /cost, /last, /sources… ещё раз в конце прохода (то, что
-    # пришло, пока он шёл); основной разбор — в начале, см. ниже
-    await handle_tg_commands(args, store, accounts, label="в конце прохода",
-                             buckets=buckets, sources=sources)
+    # При истёкшем бюджете команды заберём в начале следующего прохода.
+    # Панель строит файлы по запросу из SQLite, в R2 эти локальные копии не уходят.
+    short_on_time = args.once and deadline is not None and time.monotonic() + 30 >= deadline
+    if short_on_time:
+        print("[i] бюджет исчерпан: команды до следующего прохода, локальный экспорт пропущен",
+              file=sys.stderr)
+    else:
+        await handle_tg_commands(args, store, accounts, label="в конце прохода",
+                                 buckets=buckets, sources=sources)
 
-    # файл статистики: откуда и сколько сообщений идёт
-    if args.stats_file:
+    if args.stats_file and not short_on_time:
         report = store.stats_report(days=args.stats_days, titles_from_config=titles_by_key(sources))
         Path(args.stats_file).write_text(report, encoding="utf-8")
         csv_path = Path(args.stats_file).with_suffix(".csv")
