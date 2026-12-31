@@ -126,22 +126,22 @@ async def call(factory, paced: Paced, retries: int = 4, label: str = ""):
     слишком долгое ожидание превращается в ошибку, чат пропускается и дойдёт в следующий
     раз. Локально (max_wait нет) поведение прежнее.
     """
-    from telethon.errors import FloodWaitError, RPCError  # ленивый импорт
+    from telethon.errors import FloodWaitError, FloodPremiumWaitError, RPCError  # ленивый импорт
 
     for attempt in range(retries):
         await paced.wait()
         try:
             return await factory()
-        except FloodWaitError as exc:
+        except (FloodWaitError, FloodPremiumWaitError) as exc:
             wait = exc.seconds * 1.2 + 5
             paced.flood_until = max(getattr(paced, "flood_until", 0), time.time() + wait)
-            paced.operation_until = max(getattr(paced, "operation_until", 0), time.time() + wait)
             limit = getattr(paced, "max_wait", None)
             limit = limit() if callable(limit) else limit
             if limit is not None and wait > limit:
                 error = FloodWaitTooLong(
                     f"{label}: Telegram просит ждать {wait:.0f} с, а в бюджете прохода "
                     f"осталось {limit:.0f} с — чат пропущен, дойдёт в следующий проход")
+                error.method = getattr(exc, "method", "")
                 error.retry_after = wait
                 raise error from exc
             print(f"[flood] {label}: ждём {wait:.0f} с (Telegram просит {exc.seconds} с)", file=sys.stderr)
@@ -161,6 +161,59 @@ async def call(factory, paced: Paced, retries: int = 4, label: str = ""):
     raise RuntimeError(f"{label}: не удалось после {retries} попыток")
 
 
+class FloodGuard:
+    """Сроки по типу RPC, без параметров запроса и содержимого сообщений."""
+    def __init__(self, store, account, session):
+        self.store = store
+        self.key = f"rpc:wait:{account}:{session}"
+        self.account = account
+        self.waits = json.loads(store.bot_state_get(self.key) or "{}")
+
+    @staticmethod
+    def method(request):
+        cls = type(request)
+        return cls.__module__.split(".")[-1] + "." + cls.__name__.removesuffix("Request")
+
+    def check(self, request):
+        method = self.method(request)
+        left = self.waits.get(method, 0) - time.time()
+        if left > 0:
+            exc = FloodWaitTooLong(f"{method}: действует пауза Telegram, осталось {left:.0f} с")
+            exc.retry_after = left
+            exc.method = method
+            raise exc
+
+    def remember(self, request, seconds):
+        method = self.method(request)
+        until = time.time() + seconds * 1.2 + 5
+        self.waits[method] = max(until, self.waits.get(method, 0))
+        self.store.bot_state_set(self.key, json.dumps(self.waits))
+        print(f"[flood] [{self.account}] {method}: Telegram просит {seconds} с", file=sys.stderr)
+
+
+class GuardedRequests:
+    """Перехватываем также вложенные запросы Telethon, например ResolveUsername."""
+    flood_guard = None
+
+    async def __call__(self, request, *args, **kwargs):
+        from telethon.errors import FloodWaitError, FloodPremiumWaitError
+        guard = self.flood_guard
+        if guard is None:
+            return await super().__call__(request, *args, **kwargs)
+        batch = request if isinstance(request, (list, tuple)) else [request]
+        for item in batch:
+            guard.check(item)
+        try:
+            return await super().__call__(request, *args, **kwargs)
+        except (FloodWaitError, FloodPremiumWaitError) as exc:
+            if not getattr(exc, "radar_saved", False):
+                actual = getattr(exc, "request", None) or batch[0]
+                guard.remember(actual, exc.seconds)
+                exc.radar_saved = True
+                exc.method = guard.method(actual)
+            raise
+
+
 def make_client(session: str, api_id: int, api_hash: str, delay: float = 2.0, proxy: str | None = None):
     """Создаёт Telethon-клиент. flood_sleep_threshold=0 — FloodWait обрабатываем сами,
     чтобы видеть в логах, где именно Telegram притормозил."""
@@ -178,7 +231,10 @@ def make_client(session: str, api_id: int, api_hash: str, delay: float = 2.0, pr
             "proxy_type": {"socks5": socks.SOCKS5, "socks4": socks.SOCKS4, "http": socks.HTTP}[scheme],
             "addr": host, "port": int(port), "username": user, "password": password, "rdns": True,
         }
-    return TelegramClient(session, api_id, api_hash, **kwargs)
+    class RadarClient(GuardedRequests, TelegramClient):
+        pass
+
+    return RadarClient(session, api_id, api_hash, **kwargs)
 
 
 def invite_hash(target: str) -> str | None:

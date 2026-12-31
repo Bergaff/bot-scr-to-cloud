@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodWaitTooLong, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
+from core_telegram import (BOT_TOKEN_HINT, SESSION_ERROR_TEXT, FloodGuard, FloodWaitTooLong, PREP_BUDGET_SECONDS, Paced, TRANSIENT_LOGIN_KINDS, add_flood_hook,
                            build_notifier, call, diff_authorizations, fetch_authorizations,
                            fetch_login_notices, format_auth, format_join_snapshot, format_sessions_summary,
                            join_snapshot, reading_stalled, sessions_summary,
@@ -1818,6 +1818,11 @@ class Monitor:
                 options = {"reply_to": topic} if topic else {}
                 if last:
                     options.update(min_id=last, reverse=True)
+                guard = getattr(self.client, "flood_guard", None)
+                method = "messages.GetReplies" if topic else "messages.GetHistory"
+                if guard and guard.waits.get(method, 0) > time.time():
+                    self.read_failures.append((source.target, "FloodWaitTooLong"))
+                    continue
                 try:
                     part = await call(
                         lambda: self.client.get_messages(entity, limit=source.catchup, **options),
@@ -1829,6 +1834,7 @@ class Monitor:
                     if not topic and self.account:
                         record_access_read(self.store, self.account, source.target, exc)
                     continue
+                self.last_history_read = time.time()
                 if not topic and self.account:
                     record_access_read(self.store, self.account, source.target)
                 fresh_part = [m for m in part or [] if m.id > last]
@@ -3634,26 +3640,85 @@ async def check_sources(args, defaults: dict, sources: list, store, api_id: int,
     return code
 
 
+RPC_LABELS = {
+    "contacts.ResolveUsername": "поиск по username",
+    "messages.CheckChatInvite": "проверка приглашений",
+    "messages.ImportChatInvite": "вступление по ссылке",
+    "channels.JoinChannel": "вступление в канал",
+    "channels.GetChannels": "поиск каналов по ID",
+    "channels.GetParticipant": "проверка членства",
+    "users.GetUsers": "проверка пользователей",
+    "messages.GetHistory": "чтение истории",
+    "messages.GetReplies": "чтение тем",
+    "messages.GetPeerDialogs": "проверка новых сообщений",
+    "messages.GetDialogs": "список чатов",
+    "messages.ForwardMessages": "пересылка",
+    "messages.SendMessage": "отправка сообщений",
+}
+MSK_ZONE = timezone(timedelta(hours=3))
+
+
+def pause_details(store, acc):
+    suffix = f"{acc.name}:{acc.session}"
+    waits = _state_json(store, f"rpc:wait:{suffix}")
+    recipient = store.bot_state_get(f"rpc:recipient:{suffix}")
+    result = {}
+    for method, until in waits.items():
+        label = RPC_LABELS.get(method, method)
+        if method == recipient:
+            label += " (получатель)"
+        result[label] = until
+    for label, key in (
+        ("аккаунт (получатель)", f"forward:flood_until:{suffix}"),
+        ("пересылка", f"forward:send_until:{acc.name}"),
+        ("прежняя пауза, метод неизвестен", f"operation:flood_until:{suffix}"),
+    ):
+        until = float(store.bot_state_get(key) or 0)
+        if until:
+            if label == "пересылка" and abs(result.get("отправка сообщений", 0) - until) < 1:
+                continue
+            result[label] = max(result.get(label, 0), until)
+    return result
+
+
 def active_pauses(store, accounts, now=None):
-    """Показываем срок нашей паузы с запасом, а не обещание снятия лимита Telegram."""
     now = time.time() if now is None else now
     lines = []
     for acc in accounts:
-        for label, key in (
-            ("аккаунт", f"forward:flood_until:{acc.name}:{acc.session}"),
-            ("пересылка", f"forward:send_until:{acc.name}"),
-            ("запросы Telegram", f"operation:flood_until:{acc.name}:{acc.session}"),
-        ):
-            until = float(store.bot_state_get(key) or 0)
+        previous = len(lines)
+        for label, until in pause_details(store, acc).items():
             if until <= now:
                 continue
-            remaining = math.ceil(until - now)
-            hours, seconds = divmod(remaining, 3600)
+            hours, seconds = divmod(math.ceil(until - now), 3600)
             minutes, seconds = divmod(seconds, 60)
-            end = datetime.fromtimestamp(until, timezone(timedelta(hours=3)))
+            end = datetime.fromtimestamp(until, MSK_ZONE)
             lines.append(f"⏳ {acc.name} · {label}: осталось {hours:02}:{minutes:02}:{seconds:02} "
                          f"(до {end:%d.%m %H:%M:%S} МСК)")
+        if len(lines) > previous:
+            last = float(store.bot_state_get(f"rpc:last_read:{acc.name}:{acc.session}") or 0)
+            if last:
+                lines[-1] += f"\n   Последнее чтение: {datetime.fromtimestamp(last, MSK_ZONE):%d.%m %H:%M} МСК"
     return lines
+
+
+async def confirm_read(store, service, acc, monitor):
+    # Один и тот же срок не должен вызывать оповещение в каждом проходе.
+    read_at = getattr(monitor, "last_history_read", 0)
+    suffix = f"{acc.name}:{acc.session}"
+    key = f"rpc:recovery:{suffix}"
+    end = max(pause_details(store, acc).values(), default=0)
+    if end > time.time():
+        store.bot_state_set(key, str(end))
+    if not read_at:
+        return
+    store.bot_state_set(f"rpc:last_read:{suffix}", str(read_at))
+    # Короткая пауза, отработанная внутри одного прохода, не требует оповещения.
+    pending = float(store.bot_state_get(key) or 0)
+    if pending and max(pending, end) <= read_at:
+        if await service.send(f"✅ [{acc.name}] После паузы Telegram история чата успешно прочитана "
+                              f"в {datetime.fromtimestamp(read_at, MSK_ZONE):%H:%M} МСК.",
+                              key=f"read_restored:{acc.name}", force=True):
+            store.bot_state_set(key, "")
 
 
 class ServiceNotify:
@@ -4236,6 +4301,7 @@ async def async_main(args) -> None:
     for acc in accounts:
         cooldown = f"forward:flood_until:{acc.name}:{acc.session}"
         if args.once and float(store.bot_state_get(cooldown) or 0) > time.time():
+            store.bot_state_set(f"rpc:recovery:{acc.name}:{acc.session}", store.bot_state_get(cooldown))
             print(f"[flood] [{acc.name}] пауза Telegram ещё действует, аккаунт отложен", file=sys.stderr)
             deferred.append(acc.name)
             continue
@@ -4291,6 +4357,8 @@ async def async_main(args) -> None:
         me = await client.get_me()
         prefix = f"[{acc.name}] " if multi else ""
         print(f"[+] {prefix}вошли как {display_name(me)} (id={me.id})", file=sys.stderr)
+        if args.once and not args.test_forward:
+            client.flood_guard = FloodGuard(store, acc.name, acc.session)
         if not args.test_forward:
             await apply_profile_name(client, store, service, acc, me, accounts, paced)
         record_account_me(store, acc.name, me)
@@ -4318,19 +4386,27 @@ async def async_main(args) -> None:
             acc_paced.max_wait = 0
             if forwarder is not None:
                 forwarder.scheduled = True
+        recipient_key = f"rpc:recipient:{acc.name}:{acc.session}"
         try:
-            if forwarder is not None and not await forwarder.prepare():
-                forwarder = None
+            if forwarder is not None:
+                if not await forwarder.prepare():
+                    forwarder = None
+                elif store.bot_state_get(recipient_key):
+                    store.bot_state_set(recipient_key, "")
         except FloodWaitTooLong as exc:
-            until = time.time() + exc.retry_after
-            store.bot_state_set(cooldown, str(until))
-            note = f"[{acc.name}] получатель пересылки: пауза Telegram {exc.retry_after:.0f} с, аккаунт отложен"
-            print(f"[flood] {note}", file=sys.stderr)
-            store.log_error("FloodWaitError", note, account=acc.name)
-            deferred.append(acc.name)
-            await client.disconnect()
-            await service.send(note, key=f"flood:recipient:{acc.name}", force=True)
-            continue
+            if not args.once:
+                raise
+            # Нет подтверждённого адресата — только очередь, чтение не блокируем.
+            method = getattr(exc, "method", "") or "поиск получателя"
+            guard = client.flood_guard
+            if method not in guard.waits or guard.waits[method] <= time.time():
+                guard.waits[method] = time.time() + exc.retry_after
+                store.bot_state_set(guard.key, json.dumps(guard.waits))
+            if store.bot_state_get(recipient_key) != method:
+                store.bot_state_set(recipient_key, method)
+                store.log_error("FloodWaitError", f"[{acc.name}] {method}: получатель недоступен, "
+                                f"пересылки в очереди на {exc.retry_after:.0f} с", account=acc.name)
+            print(f"[flood] [{acc.name}] {method}: получатель на паузе, находки в очередь", file=sys.stderr)
 
         monitor = Monitor(client, store, acc_sources, notifier, acc_paced,
                           explain=args.explain, skip_out=not args.include_own,
@@ -4489,15 +4565,7 @@ async def async_main(args) -> None:
             run_read = sum(int(getattr(monitor, "counter", {}).get("scanned", 0) or 0)
                            for _a, _c, monitor in runners)
             for acc, client, monitor in runners:
-                operation = getattr(monitor.paced, "operation_until", 0)
-                if operation > time.time():
-                    key = f"operation:flood_until:{acc.name}:{acc.session}"
-                    store.bot_state_set(key, str(max(operation, float(store.bot_state_get(key) or 0))))
-                until = getattr(monitor.paced, "flood_until", 0)
-                if until:
-                    stamp = datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m %H:%M UTC")
-                    await service.send(f"⏳ [{acc.name}] Telegram FloodWait. Пауза для операции до {stamp}.",
-                                       key=f"flood:operation:{acc.name}")
+                await confirm_read(store, service, acc, monitor)
                 monitor.flush_stats()                 # счётчики — в базу до среза метрик
             for acc, client, monitor in runners:
                 # Пульс за проход. Без него панель (--panel-only) в схеме B не видела бы, жив ли

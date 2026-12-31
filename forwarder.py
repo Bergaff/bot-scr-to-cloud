@@ -61,15 +61,25 @@ class Forwarder:
         session = getattr(self.client, "session", None)
         cacheable = self.account and session is not None and str(self.target_name).startswith("@")
         if cacheable:
-            try:
-                stamp, peer_id = self.store.bot_state_get(self.cache_key, "").split(":")
-                if 0 <= time.time() - float(stamp) < 86400:
-                    peer = session.get_input_entity(self.target_name)
-                    if get_peer_id(peer) == int(peer_id):
-                        print(f"[i] [{self.account}] получатель из кеша сессии", file=sys.stderr)
-                        return peer
-            except (TypeError, ValueError, AttributeError):
-                pass
+            reason = "нет отметки"
+            record = self.store.bot_state_get(self.cache_key, "")
+            if record:
+                try:
+                    stamp, peer_id = record.split(":")
+                    reason = "пора проверить username"
+                    if 0 <= time.time() - float(stamp) < 86400:
+                        try:
+                            peer = session.get_input_entity(self.target_name)
+                        except ValueError:
+                            # Username может исчезнуть из локального индекса раньше ID.
+                            peer = session.get_input_entity(int(peer_id))
+                        if get_peer_id(peer) == int(peer_id) and getattr(peer, "access_hash", None):
+                            print(f"[i] [{self.account}] получатель из кеша сессии", file=sys.stderr)
+                            return peer
+                        reason = "ID изменился или нет access_hash"
+                except (TypeError, ValueError, AttributeError):
+                    reason = "нет подтверждённого ID в сессии"
+            print(f"[i] [{self.account}] проверка получателя: {reason}", file=sys.stderr)
         peer = await call(lambda: self.client.get_entity(self.target_name),
                           self.paced, label=f"get_entity({self.target_name})")
         if cacheable and getattr(peer, "access_hash", None):
@@ -121,7 +131,7 @@ class Forwarder:
         key, msg_id = hit["chat_key"], hit["msg_id"]
         if self.store.was_forwarded(key, msg_id):
             return "duplicate"
-        if self.scheduled and float(self.store.bot_state_get(self.pause_key) or 0) > time.time():
+        if self.scheduled and (self.target is None or float(self.store.bot_state_get(self.pause_key) or 0) > time.time()):
             return self._queue_flood(key, msg_id)
         if self._cap_reached():
             if self.stopped_reason is None:
@@ -138,7 +148,7 @@ class Forwarder:
                                       account=self.account or None)
             return "forwarded"
 
-        from telethon.errors import ChatForwardsRestrictedError, FloodWaitError, RPCError
+        from telethon.errors import ChatForwardsRestrictedError, FloodWaitError, FloodPremiumWaitError, RPCError
 
         try:
             try:
@@ -169,7 +179,9 @@ class Forwarder:
                         status, error = "copied", "forwards_restricted"
                 else:
                     status, error = "skipped", "forwards_restricted"
-        except FloodWaitError as exc:
+        except FloodWaitTooLong:
+            return self._queue_flood(key, msg_id)
+        except (FloodWaitError, FloodPremiumWaitError) as exc:
             wait = exc.seconds * 1.2 + 5
             print(f"[flood] [{self.account}] пауза пересылки {wait:.0f} с", file=sys.stderr)
             # панель увидит ограничение: пишем сами (знаем аккаунт и чат), без общего хука —
@@ -247,8 +259,8 @@ class Forwarder:
                 result["timeboxed"] = True
                 result["leftover"] += 1
                 continue
-            if self._cap_reached() or (self.scheduled and
-                    float(self.store.bot_state_get(self.pause_key) or 0) > time.time()):
+            if self._cap_reached() or (self.scheduled and (self.target is None or
+                    float(self.store.bot_state_get(self.pause_key) or 0) > time.time())):
                 result["leftover"] += 1
                 continue
             hit = self.store.get_hit(chat_key, msg_id)
