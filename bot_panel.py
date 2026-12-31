@@ -54,6 +54,7 @@ SESSION_FATAL_KINDS = ("AuthKeyDuplicatedError", "PhoneNumberBannedError", "Sess
 
 HELP_LINES = [
     ("status", "общий статус: режим, аптайм, аккаунты, находки, очередь, ошибки"),
+    ("api [аккаунт]", "вызовы Telegram, пропуски и FloodWait за 24 часа"),
     ("accounts", "по каждому аккаунту: Telegram-id, вошёл ли, пульс, счётчик/лимит, ошибки"),
     ("retrychat аккаунт чат", "снять остановку после 5 неудач для одного чата"),
     ("chats [аккаунт]", "к каким чатам привязан каждый аккаунт: название, Telegram-id, статус; длинный список — полным .txt файлом"),
@@ -562,12 +563,12 @@ class BotPanel:
         if self.transport is None:
             return False, "нет транспорта Bot API"
         if not force:
-            age = minutes_ago(self.store.bot_state_get("menu_registered_at"))
+            age = minutes_ago(self.store.bot_state_get("menu_registered_at:api"))
             if age is not None and age < self.MENU_TTL_MINUTES:
                 return False, ""
         ok, why = await self.transport.set_my_commands(self.menu_commands())
         if ok:
-            self.store.bot_state_set("menu_registered_at", utc_now().isoformat(timespec="seconds"))
+            self.store.bot_state_set("menu_registered_at:api", utc_now().isoformat(timespec="seconds"))
         elif why:
             self._log_error("bot_api", f"меню команд не обновилось: {why}")
         return ok, why
@@ -1145,6 +1146,56 @@ class BotPanel:
         elif not pieces:
             pieces.append(f"ошибок за сутки {errors}")
         return "   " + " · ".join(pieces)
+
+    def cmd_api(self, account="", *extra):
+        """Статистика обычных проходов по аккаунтам, без вызова Telegram API."""
+        if extra:
+            return "Формат команды /api или /api third"
+        views = [v for v in self.known_accounts() if not account or v.name.lower() == account.lower()]
+        if not views:
+            return "Неизвестный аккаунт. Список доступен в /accounts."
+        rows = self.store.rpc_usage()
+        lines = ["📊 Telegram API · последние 24 ч", "Вызовы Telethon после входа · время МСК"]
+        groups = {
+            "messages.GetHistory": "история", "messages.GetReplies": "темы",
+            "contacts.ResolveUsername": "поиск имён",
+            "contacts.ResolveUsername (получатель)": "поиск получателя",
+            "messages.CheckChatInvite": "приглашения", "users.GetUsers": "пользователи",
+            "channels.GetChannels": "каналы по ID", "messages.GetPeerDialogs": "проверка чатов",
+            "channels.JoinChannel": "вступления", "messages.ImportChatInvite": "вступления",
+            "messages.ForwardMessages": "пересылка", "messages.SendMessage": "отправка",
+        }
+        if not account:
+            lines.append("По методам — /api third или имя другого аккаунта")
+        for view in views:
+            items = [r for r in rows if r[0] == view.name]
+            calls, skips, floods = (sum(r[i] for r in items) for i in (2, 3, 4))
+            lines.append(f"\n{view.name} · вызовов {calls} · пропущено {skips} · FloodWait {floods}")
+            if not items:
+                lines.append("Нет замеров за этот период")
+            if not account and calls:
+                totals = {}
+                for _, method, count, *_ in items:
+                    label = groups.get(method, "прочее")
+                    totals[label] = totals.get(label, 0) + count
+                lines.append(" · ".join(f"{k} {v}" for k, v in totals.items() if v))
+            for _, method, count, skipped, hits, stamp, seconds in items:
+                if not account and not hits:
+                    continue
+                row = f"• {method} — {count}"
+                if skipped:
+                    row += f" · пауза {skipped}"
+                if hits:
+                    when = datetime.fromtimestamp(stamp, timezone(timedelta(hours=3)))
+                    row += f" · ⚠️ ×{hits}, последний {when:%d.%m %H:%M} на {seconds} с"
+                lines.append(row)
+            waits = self._state_json(f"rpc:wait:{view.name}:{view.session}")
+            for method, until in waits.items():
+                if until > time.time():
+                    end = datetime.fromtimestamp(until, timezone(timedelta(hours=3)))
+                    lines.append(f"⏳ {method} до {end:%d.%m %H:%M:%S}")
+        lines.append("\nПропуски не входят в вызовы. ⚠️ — срок от Telegram, ⏳ — пауза с запасом.")
+        return truncate("\n".join(lines), self.message_limit, hint="/api <аккаунт>")
 
     def cmd_retrychat(self, *args):
         from core_telegram import reset_chat

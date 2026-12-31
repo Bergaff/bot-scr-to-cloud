@@ -54,6 +54,12 @@ HEADERS_TXT = {
 INTENTS_TXT = {"offer": "предлагаю", "request": "ищу", "any": "объявление"}
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS rpc_usage (
+    minute INTEGER NOT NULL, account TEXT NOT NULL, method TEXT NOT NULL,
+    calls INTEGER NOT NULL, skips INTEGER NOT NULL, floods INTEGER NOT NULL,
+    last_at INTEGER NOT NULL, last_seconds INTEGER NOT NULL,
+    PRIMARY KEY(minute, account, method)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS seen (
     chat_key TEXT NOT NULL,
     msg_id   INTEGER NOT NULL,
@@ -157,6 +163,8 @@ class HitStore:
     """SQLite: дедупликация по (чат, id сообщения) + склад совпадений."""
 
     def __init__(self, path: str = "hits.sqlite3"):
+        self._rpc_buffer = {}
+        self._rpc_count = 0
         self.path = path
         self.conn = sqlite3.connect(path, check_same_thread=False)
         # WAL + busy_timeout: базу читают одновременно радар и бот-панель (возможно, второй
@@ -169,6 +177,42 @@ class HitStore:
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()
+
+    def record_rpc(self, account, method, event, seconds=0):
+        """Сводим события по минутам. В базе нет параметров RPC и содержимого сообщений."""
+        now = int(time.time())
+        key = (now // 60, account, method)
+        row = self._rpc_buffer.setdefault(key, [0, 0, 0, 0, 0])
+        row[{"call": 0, "skip": 1, "flood": 2}[event]] += 1
+        if event == "flood":
+            row[3:] = [now, seconds]
+        self._rpc_count += 1
+        if event == "flood" or self._rpc_count >= 50:
+            self.flush_rpc()
+
+    def flush_rpc(self):
+        if not self._rpc_buffer:
+            return
+        self.conn.executemany("""
+            INSERT INTO rpc_usage VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(minute, account, method) DO UPDATE SET
+                calls=calls+excluded.calls, skips=skips+excluded.skips,
+                floods=floods+excluded.floods,
+                last_seconds=CASE WHEN excluded.last_at>0 THEN excluded.last_seconds ELSE last_seconds END,
+                last_at=max(last_at,excluded.last_at)
+        """, [(*key, *row) for key, row in self._rpc_buffer.items()])
+        self.conn.commit()
+        self._rpc_buffer.clear()
+        self._rpc_count = 0
+
+    def rpc_usage(self):
+        self.flush_rpc()
+        minute = int(time.time()) // 60
+        return self.conn.execute("""
+            SELECT account, method, sum(calls), sum(skips), sum(floods), max(last_at), last_seconds
+            FROM rpc_usage WHERE minute BETWEEN ? AND ?
+            GROUP BY account, method ORDER BY account, sum(calls) DESC, method
+        """, (minute - 1439, minute)).fetchall()
 
     def _migrate(self) -> None:
         """Догоняет схему в уже существующих базах (старые файлы hits.sqlite3)."""
@@ -1026,6 +1070,7 @@ class HitStore:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, int(days)))
                   ).isoformat(timespec="seconds")
         removed: dict[str, int] = {}
+        self.conn.execute("DELETE FROM rpc_usage WHERE minute < ?", (int(time.time()) // 60 - 1439,))
         for table in ("heartbeats", "metrics", "errors"):
             cursor = self.conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
             removed[table] = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
@@ -1821,6 +1866,7 @@ class Monitor:
                 guard = getattr(self.client, "flood_guard", None)
                 method = "messages.GetReplies" if topic else "messages.GetHistory"
                 if guard and guard.waits.get(method, 0) > time.time():
+                    guard.record(method, "skip")
                     self.read_failures.append((source.target, "FloodWaitTooLong"))
                     continue
                 try:
@@ -4559,6 +4605,7 @@ async def async_main(args) -> None:
             # бюджет прохода один — последовательно второй аккаунт не успевал дочитать (14 чатов)
             outcomes = await asyncio.gather(*(read_account(a, c, m) for a, c, m in runners),
                                             return_exceptions=True)
+            store.flush_rpc()
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome

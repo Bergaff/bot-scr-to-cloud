@@ -12,6 +12,7 @@ from telethon.tl.functions.messages import GetDialogsRequest
 
 from core_telegram import FloodGuard, FloodWaitTooLong, Paced, make_client
 from forwarder import Forwarder
+from bot_panel import BotPanel
 from monitor import HitStore, active_pauses, confirm_read
 
 
@@ -46,6 +47,17 @@ async def check(path):
     assert not FloodGuard(store, "other", "s").waits
     client._call = AsyncMock(return_value="OK")
     assert await client(GetDialogsRequest(None, 0, None, 1, 0)) == "OK"
+    panel = BotPanel(store, accounts=[acc, SimpleNamespace(name="main", session="other")])
+    summary = panel.dispatch("/api").text
+    assert "fifth · вызовов 2 · пропущено 1 · FloodWait 1" in summary, summary
+    assert "поиск получателя 1" in summary and "main · вызовов 0" in summary
+    detail = panel.dispatch("/api fifth").text
+    assert "contacts.ResolveUsername (получатель)" in detail and "на 3600 с" in detail
+    assert "messages.GetDialogs" in detail and "example_bot" not in detail
+    assert "ResolveUsername" not in panel.dispatch("/api main").text
+    assert "Неизвестный" in panel.dispatch("/api unknown").text
+    with patch("monitor.time.time", return_value=time.time() + 86401):
+        assert not store.rpc_usage()
     service = SimpleNamespace(send=AsyncMock(return_value=True))
     monitor = SimpleNamespace(last_history_read=time.time())
     await confirm_read(store, service, acc, monitor)

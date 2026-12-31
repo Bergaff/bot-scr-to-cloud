@@ -174,6 +174,11 @@ class FloodGuard:
         cls = type(request)
         return cls.__module__.split(".")[-1] + "." + cls.__name__.removesuffix("Request")
 
+    def record(self, method, event, seconds=0):
+        if method == "contacts.ResolveUsername" and getattr(self, "checking_recipient", False):
+            method += " (получатель)"
+        self.store.record_rpc(self.account, method, event, seconds)
+
     def check(self, request):
         method = self.method(request)
         left = self.waits.get(method, 0) - time.time()
@@ -187,6 +192,7 @@ class FloodGuard:
         method = self.method(request)
         until = time.time() + seconds * 1.2 + 5
         self.waits[method] = max(until, self.waits.get(method, 0))
+        self.record(method, "flood", seconds)
         self.store.bot_state_set(self.key, json.dumps(self.waits))
         print(f"[flood] [{self.account}] {method}: Telegram просит {seconds} с", file=sys.stderr)
 
@@ -201,8 +207,15 @@ class GuardedRequests:
         if guard is None:
             return await super().__call__(request, *args, **kwargs)
         batch = request if isinstance(request, (list, tuple)) else [request]
+        try:
+            for item in batch:
+                guard.check(item)
+        except FloodWaitTooLong:
+            for item in batch:
+                guard.record(guard.method(item), "skip")
+            raise
         for item in batch:
-            guard.check(item)
+            guard.record(guard.method(item), "call")
         try:
             return await super().__call__(request, *args, **kwargs)
         except (FloodWaitError, FloodPremiumWaitError) as exc:

@@ -80,8 +80,15 @@ class Forwarder:
                 except (TypeError, ValueError, AttributeError):
                     reason = "нет подтверждённого ID в сессии"
             print(f"[i] [{self.account}] проверка получателя: {reason}", file=sys.stderr)
-        peer = await call(lambda: self.client.get_entity(self.target_name),
-                          self.paced, label=f"get_entity({self.target_name})")
+        guard = getattr(self.client, "flood_guard", None)
+        if guard:
+            guard.checking_recipient = True
+        try:
+            peer = await call(lambda: self.client.get_entity(self.target_name),
+                              self.paced, label=f"get_entity({self.target_name})")
+        finally:
+            if guard:
+                guard.checking_recipient = False
         if cacheable and getattr(peer, "access_hash", None):
             self.store.bot_state_set(self.cache_key, f"{time.time()}:{get_peer_id(peer)}")
         return peer
